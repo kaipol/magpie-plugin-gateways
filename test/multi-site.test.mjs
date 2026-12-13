@@ -494,9 +494,9 @@ test("浏览器登录打开对应站点，并把回调绑定到站点账号", ()
       if (!data) throw new Error("Unexpected request")
       return Response.json({ code: 0, data })
     }
-    const { XingchiPlugin, ChatflowsAIPlugin, OmniAIPlugin, ApifuliPlugin, ApikeyCasaPlugin, QingxiangPlugin, OpenMindsPlugin, AGIPlugin, KeyRuoPlugin } = await import(${JSON.stringify(new URL("../index.mjs", import.meta.url).href)})
+    const { XingchiPlugin, ChatflowsAIPlugin, OmniAIPlugin, ApifuliPlugin, ApikeyCasaPlugin, QingxiangPlugin, OpenMindsPlugin, AGIPlugin, KeyRuoPlugin, JarvisAIPlugin } = await import(${JSON.stringify(new URL("../index.mjs", import.meta.url).href)})
     const results = []
-    for (const factory of [XingchiPlugin, ChatflowsAIPlugin, OmniAIPlugin, ApifuliPlugin, ApikeyCasaPlugin, QingxiangPlugin, OpenMindsPlugin, AGIPlugin, KeyRuoPlugin]) {
+    for (const factory of [XingchiPlugin, ChatflowsAIPlugin, OmniAIPlugin, ApifuliPlugin, ApikeyCasaPlugin, QingxiangPlugin, OpenMindsPlugin, AGIPlugin, KeyRuoPlugin, JarvisAIPlugin]) {
       const plugin = await factory({})
       const login = await plugin.auth.methods.find(method => method.type === "oauth").authorize()
       results.push(await login.callback())
@@ -514,7 +514,7 @@ test("浏览器登录打开对应站点，并把回调绑定到站点账号", ()
   const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 10000 })
   expect(result.status).toBe(0)
   const { launches, results, closed } = JSON.parse(result.stdout)
-  expect(closed).toBe(11)
+  expect(closed).toBe(12)
   expect(launches).toEqual([
     ...Object.values(SITES).map(site => ({ url: `${site.panelSite}/login`, targetPrefix: `${site.panelSite}/` })),
     { url: "https://xingchiapi.com/login", targetPrefix: "https://xingchiapi.com/" },

@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-xingchi",
-  "version": "0.12.9",
-  "description": "magpie provider plugin: 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 编程网关，支持登录、额度与每日签到",
+  "version": "0.12.10",
+  "description": "magpie provider plugin: 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO、JarvisAI 编程网关，支持登录、额度与每日签到",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -31,6 +31,7 @@
     "openminds",
     "agi",
     "keyruo",
+    "jarvisai",
     "provider",
     "checkin",
     "magpie-plugin"
@@ -46,10 +47,10 @@
   "homepage": "https://github.com/kaipol/magpie-plugin-xingchi#readme",
   "magpie": {
     "icon": "https://raw.githubusercontent.com/kaipol/magpie-plugin-xingchi/main/icon.svg",
-    "name": "Xingchi / ChatflowsAI / OmniAI / Apifuli / Apikey Casa / 轻享AI / OpenMinds / AGI / KEY RUO",
+    "name": "Xingchi / ChatflowsAI / OmniAI / Apifuli / Apikey Casa / 轻享AI / OpenMinds / AGI / KEY RUO / JarvisAI",
     "summary": {
-      "en": "Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, 轻享AI, OpenMinds, AGI and KEY RUO coding gateways: browser sign-in, multiple accounts, quota windows, daily check-in and failover-friendly ChatflowsAI streaming.",
-      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 KEY RUO 编程网关：浏览器登录、多账号、额度窗口、每日签到，以及 ChatflowsAI 可切换的整段流。"
+      "en": "Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, 轻享AI, OpenMinds, AGI, KEY RUO and JarvisAI coding gateways: browser sign-in, multiple accounts, quota windows, daily check-in and failover-friendly ChatflowsAI streaming.",
+      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 与 JarvisAI 编程网关：浏览器登录、多账号、额度窗口、每日签到，以及 ChatflowsAI 可切换的整段流。"
     },
     "maxConcurrency": 4,
     "options": {

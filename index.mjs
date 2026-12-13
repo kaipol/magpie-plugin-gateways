@@ -244,16 +244,17 @@ async function panelApiRequest(panelBase, path, options = {}) {
 // 星驰用面板自带的 /user/checkin；ChatflowsAI/OmniAI 用自定义签到页的
 // /api/checkin 系列；Apifuli/Apikey Casa 用面板里的 /redeem/checkin；
 // 轻享AI 用新版 Sub2API 的 /check-in 系列；OpenMinds 用每日领取页
-// /custom/claim 背后的 /claim/api 系列。
+// /custom/claim 背后的 /claim/api 系列；JarvisAI 用福利页 /perks/ 背后的
+// /perks/api 系列。
 function checkinMode(site) {
   const style = site?.checkin?.style
-  return style === "custom" || style === "redeem" || style === "signin" || style === "claim" ? style : "panel"
+  return style === "custom" || style === "redeem" || style === "signin" || style === "claim" || style === "perks" ? style : "panel"
 }
 
 // 每个样式的签到状态接口：自定义页面挂在站点根下，其余挂在 /api/v1 下；
-// 兑换签到顺带查当月日历，新版签到与每日领取直接读状态。
+// 兑换签到顺带查当月日历，新版签到、每日领取与福利签到直接读状态。
 function checkinStatusPath(site, mode) {
-  if (mode === "custom" || mode === "signin" || mode === "claim") return site.checkin.statusPath
+  if (mode === "custom" || mode === "signin" || mode === "claim" || mode === "perks") return site.checkin.statusPath
   if (mode === "redeem") return `${site.checkin.statusPath}?month=${beijingMonth()}&page=1&page_size=1`
   return "/user/checkin"
 }
@@ -365,6 +366,24 @@ function claimCheckinData(state) {
       : Number.isFinite(claimedAmount) && status.claimed_today === true
         ? claimedAmount
         : Number.isFinite(amount) ? amount : undefined,
+    until: nextBeijingMidnight(),
+  }
+}
+
+// JarvisAI 福利签到状态：GET /perks/api/status 直接返回整段状态，签到在
+// checkin 子对象里（done/amount/streak）。账号被停用（user.banned）时不当作
+// 已启用活动，手工签到应提示不可用。
+function perksCheckinData(state) {
+  const root = state?.data ?? {}
+  const status = root.checkin && typeof root.checkin === "object" ? root.checkin : root
+  const amount = Number(status.amount)
+  const streak = Number(status.streak)
+  return {
+    status,
+    enabled: status.enabled !== false && root.user?.banned !== true,
+    checkedIn: status.done === true,
+    amount: Number.isFinite(amount) ? amount : undefined,
+    streak: Number.isFinite(streak) ? streak : undefined,
     until: nextBeijingMidnight(),
   }
 }
@@ -1232,7 +1251,7 @@ async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua) {
         return
       }
       const signal = AbortSignal.timeout(5000)
-      const read = (value) => mode === "custom" || mode === "claim"
+      const read = (value) => mode === "custom" || mode === "claim" || mode === "perks"
         ? panelApiRequest(panelBase, site.checkin.statusPath, { token: value, ua, signal })
         : panelRequest(panelBase, checkinStatusPath(site, mode), { token: value, ua, signal })
       const state = await read(token)
@@ -1245,6 +1264,7 @@ async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua) {
       }
       const summary = mode === "custom" ? customCheckinData(state)
         : mode === "claim" ? claimCheckinData(state)
+        : mode === "perks" ? perksCheckinData(state)
         : mode === "signin" ? signinCheckinData(state)
           : mode === "redeem" ? redeemCheckinData(state)
             : panelCheckinData(state)
@@ -1258,7 +1278,7 @@ async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua) {
       if (mode === "claim" && !summary.canClaim) return
       // 星驰的 checkin 预设只有样式，领取地址沿用面板默认路径。
       const claimPath = site.checkin.claimPath ?? "/user/checkin"
-      const claim = mode === "custom" || mode === "claim"
+      const claim = mode === "custom" || mode === "claim" || mode === "perks"
         ? await panelApiRequest(panelBase, claimPath, { method: "POST", token, ua, signal })
         : await panelRequest(panelBase, claimPath, { method: "POST", token, ua, signal })
       done = panelSucceeded(claim) || claim.status === 409 || claim.code === 409 ||
@@ -1284,7 +1304,7 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
   const signal = AbortSignal.timeout(3000)
   const mode = checkinMode(site)
   const read = (path, token) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
-  const readCheckin = (token) => mode === "custom" || mode === "claim"
+  const readCheckin = (token) => mode === "custom" || mode === "claim" || mode === "perks"
     ? panelApiRequest(panelBase, site.checkin.statusPath, { token, ua, signal }).catch(() => null)
     : read(checkinStatusPath(site, mode), token)
   let [checkin, profile] = await Promise.all([
@@ -1330,6 +1350,18 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
             : summary.canClaim
               ? `今日可领取 · $${summary.amount !== undefined ? summary.amount : 0}（23:59 自动领）`
               : "余额已满，暂不可领取",
+          resetsAt: summary.until,
+          aside: true,
+        })
+      }
+    } else if (mode === "perks") {
+      const summary = perksCheckinData(checkin)
+      if (summary.enabled) {
+        windows.push({
+          name: "每日签到",
+          display: summary.checkedIn
+            ? `今日已签到${summary.streak !== undefined ? ` · 连续 ${summary.streak} 天` : ""}`
+            : `今日可签到${summary.amount !== undefined ? ` · 奖励 $${summary.amount} 额度` : ""}`,
           resetsAt: summary.until,
           aside: true,
         })
@@ -1853,7 +1885,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         }
       },
       // 每日签到：星驰走面板的 /user/checkin，另外两个站点走自定义签到页的
-      // /api/checkin 系列；OpenMinds 走每日领取页 /claim/api；都用网页会话令牌鉴权。
+      // /api/checkin 系列；OpenMinds 走每日领取页 /claim/api；JarvisAI 走福利页
+      // /perks/api；都用网页会话令牌鉴权。
       async checkin(getAuth) {
         const auth = await getAuth()
         if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
@@ -1861,7 +1894,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         const ua = pickUserAgent(null, userAgent)
         const mode = checkinMode(site)
         const statusPath = checkinStatusPath(site, mode)
-        const readState = (token) => mode === "custom" || mode === "claim"
+        const readState = (token) => mode === "custom" || mode === "claim" || mode === "perks"
           ? panelApiRequest(panelBase, statusPath, { token, ua })
           : panelRequest(panelBase, statusPath, { token, ua })
         let token = String(panelTokenOf(auth) ?? "").trim()
@@ -2004,6 +2037,51 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           return {
             outcome: "failed",
             message: `领取失败：${claim.message ?? claim.data?.error ?? `HTTP ${claim.status}`}`,
+          }
+        }
+
+        if (mode === "perks") {
+          const summary = perksCheckinData(state)
+          if (!summary.enabled) {
+            return { outcome: "inactive", message: "站点当前没有开启签到活动或账号不可用" }
+          }
+          if (summary.checkedIn) {
+            return {
+              outcome: "done",
+              streak: summary.streak,
+              until: summary.until,
+              message: `今天已签到${summary.streak !== undefined ? `，连续 ${summary.streak} 天` : ""}`,
+            }
+          }
+
+          let claim
+          try {
+            claim = await panelApiRequest(panelBase, site.checkin.claimPath, { method: "POST", token, ua })
+          } catch (err) {
+            return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
+          }
+          if (panelSucceeded(claim)) {
+            const credit = Number(claim.data?.amount ?? summary.amount)
+            const streak = Number(claim.data?.streak ?? summary.streak)
+            return {
+              outcome: "claimed",
+              credit: Number.isFinite(credit) ? credit : undefined,
+              streak: Number.isFinite(streak) ? streak : undefined,
+              until: summary.until,
+              message: `签到成功，获得 $${Number.isFinite(credit) ? credit : 0} 额度${Number.isFinite(streak) ? `，连续 ${streak} 天` : ""}`,
+            }
+          }
+          if (claim.status === 409 || claim.code === 409 ||
+              /already|已签到|已领取|请先登录/i.test(String(claim.message ?? claim.reason ?? claim.data?.error ?? ""))) {
+            return {
+              outcome: "done",
+              until: summary.until,
+              message: "今天已经签过到了",
+            }
+          }
+          return {
+            outcome: "failed",
+            message: `签到失败：${claim.message ?? claim.data?.error ?? `HTTP ${claim.status}`}`,
           }
         }
 
@@ -2744,6 +2822,10 @@ export const AGIPlugin = (input, options = {}) =>
 // KEY RUO（api.keyruo.com）：没有签到，不启用轮次学习与历史封装。
 export const KeyRuoPlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.keyruo)
+
+// JarvisAI（jarvisai.to）：福利签到，不启用轮次学习与历史封装。
+export const JarvisAIPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.jarvisai)
 
 // 星驰供应商；旧版合并供应商保存的带 metadata.site 账号仍按原站点路由，
 // 这些账号的凭据写回 xingchi，不迁移、不丢失。

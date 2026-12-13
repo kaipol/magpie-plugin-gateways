@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { AGIPlugin, ApikeyCasaPlugin, ApifuliPlugin, ChatflowsAIPlugin, KeyRuoPlugin, OmniAIPlugin, OpenMindsPlugin, QingxiangPlugin, _internal, XingchiPlugin } from "../index.mjs"
+import { AGIPlugin, ApikeyCasaPlugin, ApifuliPlugin, ChatflowsAIPlugin, JarvisAIPlugin, KeyRuoPlugin, OmniAIPlugin, OpenMindsPlugin, QingxiangPlugin, _internal, XingchiPlugin } from "../index.mjs"
 import {
   browserArgs,
   browserProfileDir,
@@ -602,7 +602,7 @@ test("checkin 钩子也认 oauth 型账号", async () => {
   }
 })
 
-test("九个站点各自是独立供应商，各提供三种登录方式", async () => {
+test("十个站点各自是独立供应商，各提供三种登录方式", async () => {
   for (const [factory, id, name] of [
     [XingchiPlugin, "xingchi", "Xingchi"],
     [ChatflowsAIPlugin, "chatflowsai", "ChatflowsAI"],
@@ -613,6 +613,7 @@ test("九个站点各自是独立供应商，各提供三种登录方式", async
     [OpenMindsPlugin, "openminds", "OpenMinds"],
     [AGIPlugin, "agi", "AGI"],
     [KeyRuoPlugin, "keyruo", "KEY RUO"],
+    [JarvisAIPlugin, "jarvisai", "JarvisAI"],
   ]) {
     const plugin = await factory({}, {})
     const cfg = {}

@@ -137,6 +137,23 @@ export const SITES = Object.freeze({
     turnLimit: Object.freeze({ unit: "model", max: 105 }),
     panelUsageAuthoritative: true,
   }),
+  jarvisai: Object.freeze({
+    id: "jarvisai",
+    name: "JarvisAI",
+    baseUrl: "https://jarvisai.to/v1",
+    panelSite: "https://jarvisai.to",
+    // 签到在福利页 /perks/ 背后：GET /perks/api/status 的 checkin 子对象
+    // （done/amount/streak/tomorrow/ladder），POST /perks/api/checkin 领取。
+    checkin: Object.freeze({
+      style: "perks",
+      statusPath: "/perks/api/status",
+      claimPath: "/perks/api/checkin",
+    }),
+    // 只签到与常规供应商能力，不做轮次学习与历史封装。
+    conversationLimits: false,
+    panelUsageAuthoritative: true,
+    autoCheckin: true,
+  }),
 })
 
 export function resolveSite(id = "xingchi") {
