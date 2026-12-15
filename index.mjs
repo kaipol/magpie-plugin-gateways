@@ -1550,6 +1550,19 @@ function streamFailureStatus(message) {
   return 502
 }
 
+// Sub2API 网关的账号并发等待队列满（gateway_queue_full）：返回 429
+// "Too many pending requests, please retry later"。这不是额度或限流，只是
+// 上一批长请求还在排队/占用编号池；瞬时重试几次通常就能抢到槽位，不应直接
+// 交给 Magpie 把账号冷却 60 秒并放弃本轮。仅在尚未输出任何内容时重试。
+function isGatewayQueueFullPause(text) {
+  const value = String(text ?? "")
+  return /Too many pending requests|gateway_queue_full/i.test(value)
+}
+
+// 短暂等待后重试同一请求：让网关等待队列里的长请求先释放槽位。
+// 只用于尚未输出任何内容的 429 队列满，最多三次（合计约 9.5 秒）。
+const QUEUE_FULL_RETRY_DELAYS = [1500, 3000, 5000]
+
 function upstreamFailureResponse(status, message) {
   return Response.json({
     error: {
@@ -2572,6 +2585,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             let turnRetried = false
             let maxRetried = false
             let streamRetried = false
+            let queueFullRetried = 0
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
@@ -2708,6 +2722,18 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   /interrupted|ECONNRESET|connection (?:lost|reset)|stream failed|socket/i.test(buffered.errorText))
               if (transientStream && !streamRetried) {
                 streamRetried = true
+                continue
+              }
+              // Sub2API 账号等待队列满（429 gateway_queue_full）：不是额度耗尽，
+              // 等长请求释放槽位后在同账号重试几次，避免 Magpie 立刻把账号冷却。
+              // 仅限尚未输出任何内容；重试用尽后原样返回 429 交给路由组。
+              if (replayable && !outputStarted && !incompleteError &&
+                  (res.status === 429 || fetched.status === 429) &&
+                  queueFullRetried < QUEUE_FULL_RETRY_DELAYS.length &&
+                  isGatewayQueueFullPause(errorText)) {
+                const delay = QUEUE_FULL_RETRY_DELAYS[queueFullRetried++]
+                if (res.body) await res.body.cancel().catch(() => {})
+                await waitForRecovery(delay, recoverySignal)
                 continue
               }
               if (canFallbackUa && clientNotAllowed && !nonInteractiveClientRejected && !outputStarted && !incompleteError) {

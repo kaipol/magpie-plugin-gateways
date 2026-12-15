@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- ChatflowsAI / OmniAI 的 Sub2API `gateway_queue_full` 429（`Too many pending requests, please retry later`）改为零输出短退避重试：同一账号等待 1.5s / 3s / 5s 后重试（最多 3 次），重试用尽或已输出内容时原样返回 429 交给路由组；普通 429 限流不重试。
 - 区分直连星驰与经 Magpie 转换的 Chat 请求，补充 `chat_completions_disabled` 的排障步骤（#19）。
 - `gpt-6.3-astra` 的 Responses 请求与工具能力探测统一采用实测可用的 Codex CLI 身份；JSON 和 SSE 客户端拒绝共用文案识别，明确禁止无头批处理时不冒充其他客户端重试；被包装成 503 的未分组 key、专属余额不足和模型不可用错误不再触发瞬时故障恢复。
 - 归档边界的对齐粒度从 5 条改成 15 条（新增 `repackQuantum` 选项，默认 15，上限为预算的 1/4）。真实 Claude Code 每轮约新增 3 个模型条目，5 条粒度下对齐点 1~2 轮就会被跨过，归档仍几乎每轮变化；实测 12 轮（每轮 +3 条）不同归档数从 12 降到 5。
