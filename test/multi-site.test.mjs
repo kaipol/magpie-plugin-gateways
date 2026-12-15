@@ -148,7 +148,8 @@ test("网页登录、分组模型和工具探测使用所选站点，账号及�
         const call = seen.at(-1)
         expect(call.slice(0, 3)).toEqual([site.id, "/v1/responses", `Bearer ${site.id}-group-key`])
         const groupedCalls = seen.filter(([id, path]) => id === site.id && ["/v1/models", "/v1/responses"].includes(path))
-        expect(groupedCalls.length).toBe(3)
+        // chatflowsai（0.5x）冷缓存探测 1 次 = 3；omniai（2x）按上游规则跳过主动探测 = 2。
+        expect(groupedCalls.length).toBe(rates[site.id] <= 1 ? 3 : 2)
         expect(groupedCalls.every(call => call[2] === `Bearer ${site.id}-group-key`)).toBe(true)
       }
       for (const site of newSites) {

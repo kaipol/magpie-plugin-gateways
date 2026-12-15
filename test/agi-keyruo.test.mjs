@@ -130,7 +130,7 @@ test("KEY RUO 按 105 轮上限提前压缩，并识别上游的模型轮数报�
       const input = JSON.parse(init.body).input
       const assistants = input.filter(item => item?.role === "assistant").length
       sent.push(assistants)
-      if (assistants > 10) return Response.json({ error: {
+      if (assistants > 50) return Response.json({ error: {
         code: "invalid_request_error",
         message: "当前会话模型已回复 105 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话。" +
           "This conversation has reached 105 model turns. Run /compact to continue with a summarized context, or /new to start a new session.",
@@ -144,7 +144,7 @@ test("KEY RUO 按 105 轮上限提前压缩，并识别上游的模型轮数报�
         body: JSON.stringify({ model: "gpt-6.1-sol", input: conversation(106) }),
       })
       expect(response.status).toBe(200)
-      // 首次按预设 105 - 5 = 100 轮打包；收到报错后再按学到的上限压缩重试。
+      // 首次按预设 105 打包（对齐后约 90 条）；收到 rejectedAt 报错后按学到的 45 预算再打包（约 39 条）。
       expect(sent[0]).toBeLessThanOrEqual(100)
       expect(sent.length).toBeGreaterThanOrEqual(2)
       expect(sent.at(-1)).toBeLessThan(sent[0])

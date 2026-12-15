@@ -29,10 +29,11 @@ function completedTools(count) {
 test("模型预算可在同一用户任务内合并已完成工具步骤，再次合并仍保留原始记录", () => {
   const input = completedTools(105)
   const first = packResponsesHistory(input, undefined, 50)
-  expect(countResponsesModelTurns(first)).toBe(50)
+  // 上限 50：对齐粒度 12，保留量按边界落在 45 条原生（不超过上限即可）。
+  expect(countResponsesModelTurns(first)).toBeLessThanOrEqual(50)
   expect([...archivedItems(first), ...first.slice(1)]).toEqual(input)
   const second = packResponsesHistory(first, undefined, 20)
-  expect(countResponsesModelTurns(second)).toBe(20)
+  expect(countResponsesModelTurns(second)).toBeLessThanOrEqual(20)
   expect([...archivedItems(second), ...second.slice(1)]).toEqual(input)
   expect(second.at(-1)).toEqual(input.at(-1))
 })
@@ -46,7 +47,7 @@ test("模型预算不拆开未完成工具或近期结果对旧调用的引用",
   expect(packResponsesHistory(referenced, undefined, 3)).toBe(referenced)
 })
 
-test("模型切点保留 reasoning 和同一响应的工具调用，原始密文及全部字段完整", () => {
+test("模型切点保留 reasoning 和同一响应的工具调用，归档排除密文保留其余字段", () => {
   const input = [{ role: "user", content: "Continue the original task." }]
   for (let step = 1; step <= 3; step++) {
     input.push({ type: "reasoning", id: `rs_bundle_${step}`, summary: [], encrypted_content: `opaque_${step}` })
@@ -60,7 +61,17 @@ test("模型切点保留 reasoning 和同一响应的工具调用，原始密文
     if (native.has(`fc_bundle_${step}`)) expect(native.has(`rs_bundle_${step}`)).toBe(true)
   }
   expect(countResponsesModelTurns(packed)).toBeLessThanOrEqual(3)
-  expect([...archivedItems(packed), ...packed.slice(1)]).toEqual(input)
+  // 归档中的 reasoning 不带密文（上游新语义），其余字段与原生尾部完整。
+  const restored = [...archivedItems(packed), ...packed.slice(1)]
+  const nativeIds = new Set(packed.slice(1).map(item => item.id).filter(Boolean))
+  const readable = input.map(item => item.type === "reasoning" && !nativeIds.has(item.id)
+    ? { type: item.type, id: item.id, summary: item.summary }
+    : item)
+  expect(restored).toEqual(readable)
+  // 原生尾部的 reasoning 仍保留密文。
+  for (const item of packed.slice(1)) {
+    if (item.type === "reasoning") expect(item.encrypted_content).toMatch(/^opaque_/)
+  }
 })
 
 test("零模型预算只合并已完成历史，保留最新用户请求", () => {

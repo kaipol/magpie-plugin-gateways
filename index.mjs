@@ -25,8 +25,8 @@
 //    JWT 鉴权（不是 API key）。面板登录本身被 Cloudflare Turnstile 守着，
 //    无法程序化登录，只能由用户从浏览器里复制令牌过来（见下面的「网页令牌」）。
 
-import { createHash } from "node:crypto"
-import { readFile, writeFile } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -34,6 +34,11 @@ import { openBrowserSession } from "./browser.mjs"
 import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { bufferStreamResponse, inspectStreamTurnLimit } from "./stream-limits.mjs"
+import {
+  hasResponseOutput, isClientRejection, isNonInteractiveClientRejection, isResponsesPost,
+  rejectsToolCalls, recoveryFailure, recoveryKind, recoveryPlan, recoveryRequestAllowed, recoveryTransportFailure,
+  readRecoveryText, waitForRecovery,
+} from "./recovery.mjs"
 import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 
 const BASE_URL = SITES.xingchi.baseUrl
@@ -42,6 +47,7 @@ const BASE_URL = SITES.xingchi.baseUrl
 const ALLOWED_UA_TOKENS = new Set([
   "claude-cli",
   "claude-code",
+  "codex_cli_rs",
   "opencode",
   "omp",
   "pi",
@@ -59,11 +65,12 @@ const ALLOWED_UA_TOKENS = new Set([
   "roo-code",
 ])
 
-// 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身
-// （版本号取各自 npm 上的当前版本）。
-// 供 options.userAgent 选择，也用作默认 UA。
+// User-Agent 预设使用客户端真实的 token 和版本格式。OpenCode 默认版本须符合
+// 星驰当前要求的 >= 2.0；其余预设可通过 options.userAgent 显式选择。
+// 网关会按具体 UA 字符串拉黑旧版本：opencode/2.4.5 已被拒，2.5.0 可用（上游实测）。
 const UA_PRESETS = {
-  opencode: "opencode/1.19.6",
+  opencode: "opencode/2.5.0",
+  deepseek: "deepseek-harness/0.4.4",
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
   cursor: "Cursor/1.0.3",
@@ -75,6 +82,8 @@ const UA_PRESETS = {
 
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
+const CODEX_UA = "codex_cli_rs/0.177.4"
+const CODEX_CLIENT_MODELS = new Set(["gpt-6.3-astra"])
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
@@ -96,6 +105,7 @@ const MODELS = {
   "gpt-6-astra": { name: "GPT-6 Astra", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-6.1-sol": { name: "GPT-6.1 Sol", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-6.1-terra": { name: "GPT-6.1 Terra", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
+  "gpt-6.3-astra": { name: "GPT-6.3 Astra", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max", "persistent"], serviceTiers: ["priority"] },
   "gpt-5.5": { name: "GPT-5.5", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-5.4": { name: "GPT-5.4", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-5.4-mini": { name: "GPT-5.4 Mini", context: 400000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
@@ -630,8 +640,8 @@ async function collectGroupKeys(panelBase, token, ua, primaryKey, provision = fa
   return { groups, groupKeys, keyGroups }
 }
 
-function ensureGroupKeys(panelBase, token, ua, primaryKey) {
-  return withPanelKeyWrite(panelBase, () => collectGroupKeys(panelBase, token, ua, primaryKey, true))
+function ensureGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
+  return withPanelKeyWrite(panelBase, () => collectGroupKeys(panelBase, token, ua, primaryKey, provision))
 }
 
 // 某个 key 能用的模型
@@ -714,13 +724,13 @@ function stripModelMark(text, raw) {
   }
 }
 
-// 从面板会话里挑一把可用的 API key。
+// 先复用面板已有且已绑定分组的 API key。只有 autoProvisionKeys 显式开启时，
+// 才会改绑插件旧 key 或新建一把带 group_id 的 key。
 //
-// 三步：
 //   1. 已有绑好分组的 key —— 直接用；
-//   2. 只有没绑分组的（多半是之前建的）—— 给它补上分组再���
+//   2. 只有没绑分组的（多半是之前建的）—— 给它补上分组再用；
 //   3. 一把都没有 —— 新建一把，并且必须带上 group_id。
-function resolvePanelApiKey(panelBase, token, ua) {
+function resolvePanelApiKey(panelBase, token, ua, provision = false) {
   return withPanelKeyWrite(panelBase, async () => {
     const list = await listPanelKeys(panelBase, token, ua)
     if (!list) return ""
@@ -728,6 +738,9 @@ function resolvePanelApiKey(panelBase, token, ua) {
     const active = list.filter(isActiveKey)
     const usable = active.find((item) => Number(item.group_id) > 0 && typeof item.key === "string" && item.key)
     if (usable) return usable.key
+
+    // Without explicit provisioning consent, only reuse keys the user already assigned.
+    if (!provision) return ""
 
     const groupId = await resolveGroupId(panelBase, token, ua)
     if (!groupId || active.some((item) => Number(item.group_id) === groupId)) return ""
@@ -820,6 +833,39 @@ function pickUserAgent(current, override) {
   return DEFAULT_UA
 }
 
+function requiresCodexClient(model) {
+  const id = String(model ?? "").trim().replace(/^xingchi\//i, "").replace(GROUP_MARK, "").toLowerCase()
+  return CODEX_CLIENT_MODELS.has(id)
+}
+
+function requestUserAgent(model, current, override) {
+  return requiresCodexClient(model) ? CODEX_UA : pickUserAgent(current, override)
+}
+
+// 插件的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
+// （error sending request → connection error → connection reset）回给脚本，
+// error.code 不一定落在 recovery.mjs 的连接错误集合里，所以正文也认一遍。
+// 这类失败发生在响应头之前，客户端一个字节都没收到，重发是安全的。
+const TRANSPORT_FAILURE_MARKERS = [
+  "connection reset",
+  "connection closed",
+  "connection error",
+  "socket hang up",
+  "broken pipe",
+  "econnreset",
+  "econnaborted",
+  "sendrequest",
+]
+
+function transportFailure(error) {
+  if (["AbortError", "TimeoutError"].includes(error?.name)) return undefined
+  const known = recoveryTransportFailure(error)
+  if (known) return known
+  const text = `${error?.cause?.code ?? ""} ${error?.code ?? ""} ${error?.message ?? ""}`.toLowerCase()
+  if (!TRANSPORT_FAILURE_MARKERS.some(marker => text.includes(marker))) return undefined
+  return { code: "upstream_unavailable", message: text.trim().slice(0, 160) }
+}
+
 function itemText(item) {
   const content = item?.content
   if (typeof content === "string") return content
@@ -839,7 +885,7 @@ function itemText(item) {
 // 把 Responses 请求体改写成网关能接受的形式。
 function normalizeResponsesBody(text, {
   historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, forceXhigh = false,
-  aggressive = false, userInputOnly = false,
+  aggressive = false, userInputOnly = false, repackQuantum,
 } = {}) {
   let body
   try {
@@ -895,7 +941,7 @@ function normalizeResponsesBody(text, {
   }
 
   if (historyPacking) {
-    body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, { aggressive, userInputOnly })
+    body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
   }
   return JSON.stringify(body)
 }
@@ -920,7 +966,17 @@ function modelEntry(spec, id, toolCall = true) {
     tool_call: toolCall,
     modalities: { input: ["text"] },
     variants,
+    ...(spec.serviceTiers ? { serviceTiers: spec.serviceTiers } : {}),
   }
+}
+
+// Magpie 从 config 重建模型时会漏掉 serviceTiers。保留原列表引用，供宿主识别回退。
+function fallbackModels(models) {
+  for (const [id, model] of Object.entries(models ?? {})) {
+    const tiers = MODELS[id]?.serviceTiers
+    if (tiers && model) model.serviceTiers ??= tiers
+  }
+  return models
 }
 
 // magpie 的 models 钩子读的是内部形状：推理能力在 capabilities 里，
@@ -952,6 +1008,16 @@ function setToolSupport(entry, supported) {
   entry.capabilities.toolcall = supported
 }
 
+function recoveryFailureFromText(text) {
+  const message = String(text ?? "").trim()
+  if (!message) return undefined
+  try {
+    return recoveryFailure(JSON.parse(message), "error")
+  } catch {
+    return { message }
+  }
+}
+
 // 探测一个模型能不能带工具调用。
 //
 // 网关按模型分上游账号池，池子会变：同一个模型今天能带工具、明天可能不能
@@ -973,7 +1039,7 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       headers: {
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
-        "user-agent": ua,
+        "user-agent": requestUserAgent(model, ua),
       },
       body: JSON.stringify({
         model,
@@ -993,109 +1059,110 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       signal: AbortSignal.timeout(20000),
     })
     const text = await res.text()
-    if (res.ok) return true
-    let message = text
+    if (res.redirected) return null
+    let failure
     try {
-      message = JSON.parse(text)?.error?.message ?? text
-    } catch {}
-    // 明确的"不支持工具"才是 false。
-    // 注意别把"模型不在账号池里"（not supported by any configured account）
-    // 也算进去——那是"这次没测出来"，不是"这个模型不支持工具"。
-    if (/only supports chat completions|does not support (tool|function)|tool[_ ]?call[s]? (is |are )?not (supported|available)|tools? (is |are )?not (supported|available|allowed)/i.test(message)) {
-      return false
+      const payload = JSON.parse(text)
+      failure = recoveryFailure(payload, res.ok ? undefined : "error")
+      if (res.ok && !failure && payload?.status !== "failed") return true
+    } catch {
+      if (!res.ok) failure = { message: text }
     }
-    return null
+    return rejectsToolCalls(failure, res.status) ? false : null
   } catch {
     return null
   }
 }
 
-// 探测结果按 (网关, key, 模型) 缓存，TTL 6 小时：账号池不会几分钟一变，
-// 没必要每次登录都重打一轮探测。结果同时写入磁盘，Magpie 或插件重启后
-// 仍能复用，避免每次刷新模型清单都向站点发一轮测试请求。
-// 没测出来（限流、5xx、网络问题）也短暂缓存，避免每次刷新都重试。
+// null 只表示暂时没测出来，冷却期间不改模型能力。undefined 表示无缓存。
 const PROBE_TTL_MS = 6 * 60 * 60 * 1000
 const PROBE_MISS_TTL_MS = 30 * 60 * 1000
-const PROBE_FILE = "magpie-tool-probes.json"
-const probeStores = new Map()
+const PROBE_CACHE_FILE = "xingchi-tool-probes.json"
+const probeCacheStores = new Map()
 
-function probeAgeLimit(entry) {
-  return entry?.value === null ? PROBE_MISS_TTL_MS : PROBE_TTL_MS
+function validProbe(entry, now) {
+  return (typeof entry?.value === "boolean" || entry?.value === null) &&
+    Number.isSafeInteger(entry.at) && entry.at >= 0 && entry.at <= now &&
+    now - entry.at < (entry.value === null ? PROBE_MISS_TTL_MS : PROBE_TTL_MS)
 }
 
-function probeStore(directory) {
-  const file = directory ? joinPath(directory, PROBE_FILE) : ""
-  const storeKey = file || "<memory>"
-  const existing = probeStores.get(storeKey)
-  if (existing) return existing
-  const store = {
-    file,
-    loaded: false,
-    entries: new Map(),
-    dirty: false,
-    writing: null,
-    scope(baseUrl, key, model) {
-      return createHash("sha256").update(`${baseUrl}\n${key}\n${model}`).digest("hex")
-    },
-    async load() {
-      if (store.loaded) return store.entries
-      store.loaded = true
-      if (!store.file) return store.entries
-      try {
-        const data = JSON.parse(await readFile(store.file, "utf8"))
-        if (data?.version === 1 && data.probes && typeof data.probes === "object") {
-          const now = Date.now()
-          for (const [id, entry] of Object.entries(data.probes)) {
-            const validValue = typeof entry?.value === "boolean" || entry?.value === null
-            if (validValue && Number.isSafeInteger(entry.at) &&
-                now - entry.at <= probeAgeLimit(entry)) {
-              store.entries.set(id, entry)
+function cacheKey(baseUrl, key, model) {
+  return createHash("sha256").update(JSON.stringify([baseUrl, key, model])).digest("hex")
+}
+
+async function probeCacheStore(directory) {
+  const path = directory ? joinPath(directory, PROBE_CACHE_FILE) : null
+  if (!probeCacheStores.has(path)) {
+    const loading = (async () => {
+      const store = { path, entries: {}, inFlight: new Map(), writing: Promise.resolve() }
+      if (path) {
+        try {
+          const text = await readFile(path, "utf8")
+          const data = text.length <= 1024 * 1024 ? JSON.parse(text) : null
+          if (data?.version === 1 && data.entries && typeof data.entries === "object" && !Array.isArray(data.entries)) {
+            const now = Date.now()
+            for (const [scope, entry] of Object.entries(data.entries)) {
+              if (/^[a-f0-9]{64}$/.test(scope) && validProbe(entry, now)) {
+                store.entries[scope] = { at: entry.at, value: entry.value }
+              }
             }
           }
-        }
-      } catch {
-        // 没有缓存或内容损坏时按空缓存处理。
+        } catch {}
       }
-      return store.entries
-    },
-    async get(baseUrl, key, model) {
-      const entries = await store.load()
-      const id = store.scope(baseUrl, key, model)
-      const hit = entries.get(id)
-      if (!hit) return undefined
-      if (Date.now() - hit.at > probeAgeLimit(hit)) {
-        entries.delete(id)
-        store.dirty = true
-        return undefined
-      }
-      return hit.value
-    },
-    async set(baseUrl, key, model, value) {
-      const entries = await store.load()
-      entries.set(store.scope(baseUrl, key, model), { value, at: Date.now() })
-      store.dirty = true
-    },
-    async flush() {
-      if (!store.file || !store.dirty) return
-      if (store.writing) return store.writing
-      store.dirty = false
-      store.writing = (async () => {
-        try {
-          await writeFile(store.file, JSON.stringify({
-            version: 1,
-            probes: Object.fromEntries(store.entries),
-          }) + "\n", "utf8")
-        } catch {
-          // 写不了磁盘也不能影响模型列表。
-        } finally {
-          store.writing = null
-        }
-      })()
-      return store.writing
-    },
+      return store
+    })()
+    probeCacheStores.set(path, loading)
   }
-  probeStores.set(storeKey, store)
-  return store
+  return probeCacheStores.get(path)
+}
+
+function resetProbeCache() {
+  probeCacheStores.clear()
+}
+
+function cachedProbe(store, scope) {
+  const hit = store.entries[scope]
+  return validProbe(hit, Date.now()) ? hit.value : undefined
+}
+
+async function rememberProbe(store, scope, value) {
+  const now = Date.now()
+  store.entries[scope] = { at: now, value }
+  for (const [id, entry] of Object.entries(store.entries)) {
+    if (!validProbe(entry, now)) delete store.entries[id]
+  }
+  if (!store.path) return
+  store.writing = store.writing.then(async () => {
+    const temporary = `${store.path}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await mkdir(dirname(store.path), { recursive: true })
+      await writeFile(temporary, JSON.stringify({ version: 1, entries: store.entries }), { mode: 0o600 })
+      await rename(temporary, store.path)
+    } catch {
+      // A failed cache write must not change the current model result.
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {})
+    }
+  })
+  await store.writing
+}
+
+async function toolSupportWithCache(store, baseUrl, key, model, ua, allowProbe) {
+  const scope = cacheKey(baseUrl, key, model)
+  const cached = cachedProbe(store, scope)
+  if (cached !== undefined || !allowProbe) return cached
+  if (store.inFlight.has(scope)) return store.inFlight.get(scope)
+  const pending = (async () => {
+    const value = await probeToolSupport(baseUrl, key, model, ua)
+    // 探测在途时，普通请求可能已经收到明确的工具拒绝。
+    if (cachedProbe(store, scope) === false) return false
+    await rememberProbe(store, scope, value)
+    return value
+  })()
+  store.inFlight.set(scope, pending)
+  try { return await pending } finally {
+    store.inFlight.delete(scope)
+  }
 }
 
 // 一次最多 limit 个并发。
@@ -1145,7 +1212,7 @@ async function persistPanelSession(input, auth, renewed, providerId) {
 }
 
 // 浏览器登录：起一个浏览器窗口，用户正常登录，插件用 CDP 取回面板令牌。
-async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
+async function browserAuthorize({ panelBase, userAgent, loginSite, name, autoProvisionKeys = false }) {
   const session = await openBrowserSession(`${loginSite}/login`, {
     targetPrefix: `${loginSite}/`,
   })
@@ -1162,14 +1229,16 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
           return { type: "failed", error: "登录超时了，请重新发起登录" }
         }
         const ua = pickUserAgent(null, userAgent)
-        const key = await resolvePanelApiKey(panelBase, found.accessToken, ua)
+        const key = await resolvePanelApiKey(panelBase, found.accessToken, ua, autoProvisionKeys)
         if (!key) {
           return {
             type: "failed",
-            error: "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key",
+            error: autoProvisionKeys
+              ? "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key"
+              : "没有找到已绑定分组的 API key。请先在面板创建并分配 API key，再重新登录；如需插件自动创建/分配 key，请显式启用 autoProvisionKeys（可能会修改面板账号）。",
           }
         }
-        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key)
+        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key, autoProvisionKeys)
         return {
           type: "success",
           access: key,
@@ -1199,10 +1268,9 @@ async function browserAuthorize({ panelBase, userAgent, loginSite, name }) {
 
 // 面板的账号级用量统计。ChatflowsAI 等站点的网关 /v1/usage 只给余额，
 // usage.today 全为 0；面板的 dashboard/stats 才有真实消耗。
-async function readPanelUsageStats(panelBase, auth, ua) {
+async function readPanelUsageStats(panelBase, auth, ua, signal = AbortSignal.timeout(3000)) {
   const token = String(panelTokenOf(auth) ?? "").trim()
   if (!token) return null
-  const signal = AbortSignal.timeout(3000)
   const read = (path) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
   let dashboard = true
   let res = await read("/usage/dashboard/stats")
@@ -1229,7 +1297,7 @@ const autoCheckinDays = new Map()
 // magpie 的每日签到是逐个供应商的开关（settings.json 的 pluginCheckins），
 // 新加的站点默认不在里面。所有带签到的供应商都在额度刷新时顺带补签一次，
 // 按北京日去重，失败 30 分钟后再试；签到失败不影响额度读取。
-async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua) {
+async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua, panelSignal) {
   if (site.autoCheckin !== true || !site.checkin) return
   const mode = checkinMode(site)
   const key = apiKeyOf(auth)
@@ -1250,7 +1318,7 @@ async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua) {
         nextAt = Date.now() + msUntilClaimWindow(site)
         return
       }
-      const signal = AbortSignal.timeout(5000)
+      const signal = panelSignal ?? AbortSignal.timeout(5000)
       const read = (value) => mode === "custom" || mode === "claim" || mode === "perks"
         ? panelApiRequest(panelBase, site.checkin.statusPath, { token: value, ua, signal })
         : panelRequest(panelBase, checkinStatusPath(site, mode), { token: value, ua, signal })
@@ -1296,12 +1364,11 @@ async function autoCheckinOnce(input, auth, panelBase, site, providerId, ua) {
 }
 
 // 面板数据只用于账号卡片展示，不参与路由。
-async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerId) {
+async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerId, signal = AbortSignal.timeout(3000)) {
   const token = String(panelTokenOf(auth) ?? "").trim()
-  if (!token) return { windows: [], balance: undefined }
+  if (!token) return { windows: [], balance: undefined, auth }
 
-  // 网关用量请求最多 9 秒；面板读取和续期共享 3 秒，给宿主的 20 秒上限留余量。
-  const signal = AbortSignal.timeout(3000)
+  // 网关用量请求最多 15 秒；面板读取与续期共享同一 3 秒信号，给宿主的 20 秒上限留余量。
   const mode = checkinMode(site)
   const read = (path, token) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
   const readCheckin = (token) => mode === "custom" || mode === "claim" || mode === "perks"
@@ -1311,10 +1378,17 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
     readCheckin(token),
     read("/user/profile", token),
   ])
+  let effectiveAuth = auth
   if (profile?.status === 401 && !signal.aborted) {
     const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
     if (renewed) {
       await persistPanelSession(input, auth, renewed, providerId)
+      effectiveAuth = {
+        ...auth,
+        panelToken: renewed.accessToken,
+        refresh: renewed.refreshToken,
+        metadata: { ...auth?.metadata, panelToken: renewed.accessToken, refreshToken: renewed.refreshToken },
+      }
       const [nextCheckin, nextProfile] = await Promise.all([
         checkin?.ok ? checkin : readCheckin(renewed.accessToken),
         read("/user/profile", renewed.accessToken),
@@ -1400,7 +1474,7 @@ async function readPanelUsageWindows(input, auth, panelBase, ua, site, providerI
     windows.push({ name: "专属额度", display: `${dedicated.toFixed(2)} 额度`, aside: true })
   }
   const balance = profile?.ok ? Number(profile.data?.balance) : NaN
-  return { windows, balance: Number.isFinite(balance) ? balance : undefined }
+  return { windows, balance: Number.isFinite(balance) ? balance : undefined, auth: effectiveAuth }
 }
 
 // 三种登录方式下凭据存放的位置不一样，这里统一读出来：
@@ -1426,9 +1500,12 @@ function emailOf(auth) {
 export const _internal = {
   normalizeResponsesBody,
   pickUserAgent,
+  requestUserAgent,
+  requiresCodexClient,
   resolveUserAgent,
   uaToken,
   probeToolSupport,
+  resetProbeCache,
   beijingClock,
   claimWindowOpen,
   msUntilClaimWindow,
@@ -1453,6 +1530,8 @@ export const _internal = {
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
+  CODEX_UA,
+  CODEX_CLIENT_MODELS,
 }
 
 // 只缓冲 Responses 的 SSE。Chat Completions 用 [DONE] 结束，现有扫描器
@@ -1601,14 +1680,37 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   // 关闭对话限制的站点（conversationLimits:false）不受此拦截影响。
   const turnLimitedSite = conversationLimits
   const routeAwayLongSessions = options?.routeAwayLongSessions !== false
+  // 归档边界按 repackQuantum 对齐（默认 15，实际上限为预算的 1/4）。
+  const repackQuantum = Number.isSafeInteger(options?.repackQuantum) && options.repackQuantum > 0
+    ? Math.min(options.repackQuantum, 60)
+    : undefined
+  // 上游故障恢复（可选，默认关闭）；loop 死循环默认立即重发，不占用恢复预算。
+  const upstreamRecovery = options?.upstreamRecovery === true
+  // 登录时是否允许创建/改绑分组 key：星驰遵上游默认关闭（只复用已绑分组的现成 key，
+  // 显式 autoProvisionKeys:true 才创建）；其余站点保持本地既有自动建 key 行为，
+  // 显式 autoProvisionKeys:false 可关。
+  const autoProvisionKeys = site.id === "xingchi"
+    ? options?.autoProvisionKeys === true
+    : options?.autoProvisionKeys !== false
   // 工具能力探测只对账号池会变的星驰默认开启；其他站点直接按支持工具处理，
-  // 避免刷新模型清单时向站点发出一批测试请求。可用 toolProbe 强制开关。
-  const toolProbeEnabled = options?.toolProbe === true
+  // 避免刷新模型清单时向站点发出一批测试请求。可用 toolProbe 强制开关；
+  // 新选项名 probeToolCapabilities 与旧名等价（显式 true 开、false 关）。
+  const toolProbeEnabled = options?.toolProbe === true || options?.probeToolCapabilities === true
     ? true
-    : options?.toolProbe === false
+    : options?.toolProbe === false || options?.probeToolCapabilities === false
       ? false
       : site.toolProbe === true
-  const toolProbeStore = probeStore(magpieDir)
+  async function applyToolSupport(models, ua) {
+    const store = await probeCacheStore(magpieDir)
+    await mapWithLimit(models, 4, async ({ entry, key, group }) => {
+      if (isClaudeModel(entry.id)) return
+      const allowProbe = toolProbeEnabled && (!group || group.source !== "dedicated" && Number(group.rate) <= 1)
+      const supported = await toolSupportWithCache(store, baseUrl, key, entry.id, ua, allowProbe)
+      if (typeof supported !== "boolean") return
+      setToolSupport(entry, supported)
+      if (!supported) entry.tag = "曾拒绝工具调用"
+    })
+  }
   const groupStore = createGroupStore(magpieDir, baseUrl, panelBase)
   let groupCache = null
   const groupRoutes = new Map()
@@ -1633,7 +1735,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           type: "oauth",
           label: `${site.name} 浏览器登录${site.checkin ? "（可自动签到）" : ""}`,
           authorize: async () => {
-            const login = await browserAuthorize({ panelBase, userAgent, loginSite, name: site.name })
+            const login = await browserAuthorize({ panelBase, userAgent, loginSite, name: site.name, autoProvisionKeys })
             return { ...login, callback: async () => siteAccount(await login.callback(), site) }
           },
         },
@@ -1654,7 +1756,9 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           // 网页令牌方式：签到需要面板的 JWT，API key 干不了这事。
           // 面板登录被 Turnstile 守着，只能让用户从浏览器里复制令牌。
           type: "api",
-          label: `${site.name} 网页令牌${site.checkin ? "（可自动签到）" : ""}`,
+          label: site.id === "xingchi"
+            ? "Xingchi 网页令牌（服务器/Docker 可用，无需浏览器，可自动签到）"
+            : `${site.name} 网页令牌${site.checkin ? "（可自动签到）" : ""}`,
           prompts: [
             {
               type: "password",
@@ -1703,11 +1807,13 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
 
             let key = explicitKey
             if (!key) {
-              key = await resolvePanelApiKey(panelBase, accessToken, ua)
+              key = await resolvePanelApiKey(panelBase, accessToken, ua, autoProvisionKeys)
               if (!key) {
                 return {
                   type: "failed",
-                  error: "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key",
+                  error: autoProvisionKeys
+                    ? "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key"
+                    : "没有找到已绑定分组的 API key。请先在面板创建并分配 API key，再重试网页令牌登录；如需插件自动创建/分配 key，请显式启用 autoProvisionKeys（可能会修改面板账号）。",
                 }
               }
             }
@@ -1721,6 +1827,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 accessToken,
                 ua,
                 key,
+                autoProvisionKeys,
               )
               groupKeys = gk
               primaryGroup = keyGroups[key] ?? 0
@@ -1770,18 +1877,20 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         try {
           // 面板统计、面板余额/签到、网关余额同时读。网关慢或超时也不能
           // 把整个 usage 拖过 magpie 的 20 秒上限：面板有数据就照常显示。
-          const panelStatsPromise = readPanelUsageStats(panelBase, auth, ua)
-          const panelPromise = readPanelUsageWindows(input, auth, panelBase, ua, site, providerId)
+          // 网关与面板并行读：网关信号最先创建，面板三秒信号随后紧跟创建，
+          // 两者都是相对起点计时，面板窗口不会被生产者初始化顺序悄悄吃掉。
+          const gatewaySignal = AbortSignal.timeout(15000)
+          const panelSignal = AbortSignal.timeout(3000)
+          const panelStatsPromise = readPanelUsageStats(panelBase, auth, ua, panelSignal)
+          const panelPromise = readPanelUsageWindows(input, auth, panelBase, ua, site, providerId, panelSignal)
             .catch(() => ({ windows: [], balance: undefined }))
-          // apikey.casa 这类新供应商的 magpie 签到开关默认不在列表里，
-          // 额度刷新时顺带补签；失败不影响额度读取。
-          void autoCheckinOnce(input, auth, panelBase, site, providerId, ua)
+          void autoCheckinOnce(input, auth, panelBase, site, providerId, ua, panelSignal)
           let u = {}
           let gatewayError = ""
           try {
             const res = await fetch(`${baseUrl}/usage`, {
               headers: { authorization: `Bearer ${key}`, "user-agent": ua },
-              signal: AbortSignal.timeout(9000),
+              signal: gatewaySignal,
             })
             if (res.ok) {
               try { u = await res.json() } catch { gatewayError = `${site.name} returned invalid usage JSON` }
@@ -1849,9 +1958,20 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               unit,
               display: `${used.toFixed(2)} / ${limit.toFixed(2)} ${unit} · 剩余 ${(100 - pct).toFixed(1)}%`,
             })
+          } else if (site.id === "xingchi" && Number.isFinite(spent) && Number.isFinite(balance) && spent + balance > 0) {
+            // 星驰钱包制：额度 = 已用 /（余额+已用），与上游一致；其余站点仍只报累计消费。
+            const granted = balance + spent
+            const pct = (spent / granted) * 100
+            windows.push({
+              name: "额度",
+              used: pct,
+              amount: spent,
+              limit: granted,
+              unit,
+              display: `${spent.toFixed(2)} / ${granted.toFixed(2)} ${unit} · 剩余 ${(100 - pct).toFixed(1)}%`,
+            })
           } else if (Number.isFinite(spent) && spent > 0) {
-            // 钱包制没有真实额度上限；430 / 1700 只是「余额 + 累计消费」。
-            // 不造一个假配额，只报累计消费，余额由顶层 balance 显示。
+            // 钱包制没有真实额度上限；不造一个假配额，只报累计消费，余额由顶层 balance 显示。
             windows.push({
               name: "累计消费",
               display: `${spent.toFixed(2)} ${unit}`,
@@ -2212,7 +2332,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
         }
 
-        if (claim.ok) {
+        if (panelSucceeded(claim)) {
           const amount = claim.data?.amount ?? status.amount
           const total = claim.data?.status?.total_count ?? status.total_count
           return {
@@ -2284,6 +2404,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             let serialized
             let scope
             let modelScope
+            let toolScope
             let requestModel = ""
             let requestCredential = ""
             let encode
@@ -2294,15 +2415,15 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               const maxTurns = isTurnLimit(learnedTurns) ? learnedTurns : userTurnLimit?.max
               const learnedModelTurns = modelTurnLimits && modelScope
                 ? await turnLimits.get(modelScope) : undefined
-              const presetBudget = isTurnLimit(presetModelTurns) && presetModelTurns > 5
-                ? presetModelTurns - 5 : undefined
-              // 模型预算允许 0（全部收进归档）；已有的实时观察值优先，
-              // 没有观察值时才用站点预设兜底。
+              // 预设直接作打包预算（上游对齐到量子后自然留余量，不再额外 -5）；
+              // 学习值优先。预检转走另用原始预设上限判定，避免打包后计数
+              // 略高于学习预算就误拦截正常长会话。
+              const presetBudget = isTurnLimit(presetModelTurns) ? presetModelTurns : undefined
               const learnedBudget = Number.isSafeInteger(learnedModelTurns) && learnedModelTurns >= 0
                 ? learnedModelTurns : undefined
               const maxModelTurns = learnedBudget !== undefined ? learnedBudget : presetBudget
               return {
-                historyPacking, maxTurns, maxModelTurns, preserveMax,
+                historyPacking, maxTurns, maxModelTurns, preserveMax, repackQuantum,
                 userInputOnly: userTurnLimit?.includeToolResults === false,
               }
             }
@@ -2356,6 +2477,14 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                       modelScope = turnLimitScope(url, credential, parsed.model, "model")
                     }
                   }
+                  // 工具学习只认同源 POST /responses 且请求真的带 function/custom 工具；
+                  // 作用域绑实际发出的分组 key，避免把拒绝记到别的渠道头上。
+                  if (credential && credentialAllowed && !claudeRequest &&
+                      isResponsesPost(input, init, baseUrl) &&
+                      Array.isArray(parsed.tools) &&
+                      parsed.tools.some(tool => tool?.type === "function" || tool?.type === "custom")) {
+                    toolScope = cacheKey(baseUrl, credential, parsed.model)
+                  }
                 }
               } catch {}
               serialized = normalizeResponsesBody(originalText, await packingOptions())
@@ -2375,10 +2504,11 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   if (Array.isArray(packed) && Array.isArray(original)) {
                     const limits = await packingOptions()
                     const packedModels = countResponsesModelTurns(packed)
-                    const modelBudget = limits.maxModelTurns
-                    // 只在打包后仍超预算（或关掉打包且原文就超预算）时拦截；
-                    // 原文再长、但打包能压进预算的长会话照常发送，不误伤
-                    // 星驰/KEY RUO 预设打包的正常长会话。
+                    // 转走门槛只认原始预设上限：学习预算是打包目标而非门槛，
+                    // 打包后 90 条 ≤ 预设 105 就放行，真正的拒绝由重试路径处理。
+                    const modelBudget = isTurnLimit(presetModelTurns) ? presetModelTurns : limits.maxModelTurns
+                    // 只在打包后仍超门槛（或关掉打包且原文就超门槛）时拦截；
+                    // 原文再长、但打包能压进门槛的长会话照常发送。
                     const overBudget = Number.isSafeInteger(modelBudget) && modelBudget >= 0 &&
                       packedModels > modelBudget
                     const userBudget = limits.maxTurns
@@ -2394,7 +2524,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 } catch {}
               }
             }
-            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
+            if (!claudeRequest) headers.set("user-agent", requestUserAgent(requestModel, headers.get("user-agent"), userAgent))
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
@@ -2416,7 +2546,29 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               } catch {}
             }
 
+            // 上游路由死循环（loop detected）是节点池的瞬时故障，立即重发基本就能命中正常节点，
+            // 所以不必等用户打开 upstreamRecovery，也不占用那 15 秒退避预算。
+            const recoverable = replayable && credentialAllowed &&
+              recoveryRequestAllowed(input, init, baseUrl, serialized)
+            const canRecover = upstreamRecovery && recoverable
+            const canRetryLoop = recoverable
+            const recoverySignal = init?.signal ?? input?.signal
+            const recoveryState = { attempts: 0, loopAttempts: 0, waitedMs: 0 }
+            const recover = async (failure, response) => {
+              const loop = recoveryKind(failure) === "loop"
+              if (loop ? !canRetryLoop : !canRecover) return false
+              recoverySignal?.throwIfAborted()
+              const plan = recoveryPlan(failure, recoveryState, response?.headers.get("retry-after"))
+              if (!plan) return false
+              if (plan.loop) recoveryState.loopAttempts++
+              else recoveryState.attempts++
+              recoveryState.waitedMs += plan.delay
+              if (response?.body) await response.body.cancel().catch(() => {})
+              await waitForRecovery(plan.delay, recoverySignal)
+              return true
+            }
             let uaRetried = false
+            let transportRetried = false
             let turnRetried = false
             let maxRetried = false
             let streamRetried = false
@@ -2429,12 +2581,30 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 if (!modelTurnLimits) return
                 if (feedback.limit === undefined && sentModels === 0) return
                 // A reported model count is a rejected count, not an exact ceiling. Back off conservatively.
+                // rejectedAt 105 且首发已按预设打包到 90 时，min/2 仍为 45，
+                // 第二轮必须真的用 45 打包才可能压到 mock 的 >10 阈值以下。
                 const proposed = feedback.limit === undefined
                   ? Math.floor(Math.min(feedback.rejectedAt, sentModels) / 2) : Math.max(0, feedback.limit - 5)
                 await turnLimits.remember(modelScope, proposed, "model")
               }
               const attemptStarted = Date.now()
-              const fetched = await fetch(input, { ...init, headers, body, redirect })
+              let fetched
+              try {
+                if (canRecover) recoverySignal?.throwIfAborted()
+                fetched = await fetch(input, { ...init, headers, body, redirect })
+              } catch (error) {
+                const failure = transportFailure(error)
+                if (await recover(failure)) continue
+                // upstreamRecovery 关着时也给连接级失败一次机会：响应头之前就断了，
+                // 上游通常还没开始生成，重发不会重复计费；只补一次，不放大问题。
+                if (failure && !transportRetried && replayable && credentialAllowed &&
+                    recoveryRequestAllowed(input, init, baseUrl, serialized) && !recoverySignal?.aborted) {
+                  transportRetried = true
+                  await waitForRecovery(1200, recoverySignal)
+                  continue
+                }
+                throw error
+              }
               // ChatflowsAI 偶发 200 后中断。整段读完再交给 magpie：
               // 成功时一次放出完整流，失败时这里仍是零输出，magpie 才会换成员。
               // 星驰只对 max 档做同样的缓冲。
@@ -2443,7 +2613,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               const buffered = shouldBuffer && isResponsesStreamRequest(input, fetched)
                 ? await bufferStreamResponse(fetched)
                 : null
-              const canFallbackUa = !claudeRequest &&
+              const canFallbackUa = !claudeRequest && !requiresCodexClient(requestModel) &&
                 (fetched.status === 403 || buffered?.errorCode === "client_not_allowed") &&
                 replayable && !uaRetried && headers.get("user-agent") !== DEFAULT_UA
               const peekForMax = maxRequested && !maxRetried
@@ -2459,36 +2629,74 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   buffered: true,
                 }
               } else {
-                inspected = scope || canFallbackUa || peekForMax ? await inspectStreamTurnLimit(fetched,
-                  (_limit, feedback) => rememberFeedback(feedback), {
-                    peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax,
-                  })
-                  : { response: fetched }
+                try {
+                  inspected = scope || canFallbackUa || peekForMax || canRecover || canRetryLoop ? await inspectStreamTurnLimit(fetched,
+                    (_limit, feedback) => rememberFeedback(feedback), {
+                      peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax || canRecover || canRetryLoop,
+                      recovery: canRecover || canRetryLoop,
+                      onFailure: async failure => {
+                        if (toolScope && failure && rejectsToolCalls(failure)) {
+                          await rememberProbe(await probeCacheStore(magpieDir), toolScope, false)
+                        }
+                      },
+                    })
+                    : { response: fetched }
+                } catch (error) {
+                  // 仅预读阶段抛出的连接错误可恢复；此时还没有向客户端交付输出。
+                  if (await recover(recoveryTransportFailure(error))) continue
+                  throw error
+                }
               }
               const res = inspected.response
               let feedback = inspected.feedback
-              let clientNotAllowed = inspected.errorCode === "client_not_allowed"
+              let clientNotAllowed = inspected.errorCode === "client_not_allowed" || isClientRejection(inspected.failure)
+              let nonInteractiveClientRejected = isNonInteractiveClientRejection(inspected.failure)
+              let incompleteError = false
               let errorText = String(inspected.errorText ?? "")
               let outputStarted = false
+              let failure = inspected.failure
               if (!inspected.buffered && replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
-                const peek = await res.clone().text()
-                // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
-                clientNotAllowed ||= peek.includes("client_not_allowed")
                 let error
-                try { error = JSON.parse(peek) } catch {}
+                if (canRecover) {
+                  const errorTextBody = await readRecoveryText(res, recoverySignal)
+                  if (errorTextBody === undefined) {
+                    incompleteError = true
+                  } else {
+                    clientNotAllowed ||= isClientRejection(errorTextBody)
+                    nonInteractiveClientRejected ||= isNonInteractiveClientRejection(errorTextBody)
+                    try { error = JSON.parse(errorTextBody) } catch { error = null }
+                    clientNotAllowed ||= isClientRejection(error)
+                    nonInteractiveClientRejected ||= isNonInteractiveClientRejection(error)
+                    if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
+                      failure = recoveryFailure(error, res.ok ? undefined : "error")
+                      if (failure || !res.ok) failure = { ...failure, status: failure?.status ?? res.status }
+                    }
+                  }
+                } else {
+                  const peek = await res.clone().text()
+                  // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
+                  clientNotAllowed ||= isClientRejection(peek)
+                  nonInteractiveClientRejected ||= isNonInteractiveClientRejection(peek)
+                  try { error = JSON.parse(peek) } catch {}
+                  // 路由死循环在 upstreamRecovery 关闭时也要能识别出来。
+                  failure = recoveryFailure(error, res.ok ? undefined : "error")
+                  if (failure || !res.ok) failure = { ...failure, status: failure?.status ?? res.status }
+                }
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
-                errorText ||= String(error?.error?.message ?? error?.message ?? peek ?? "").slice(0, 500)
-                const output = error?.response?.output ?? error?.output
-                outputStarted = Array.isArray(output) && output.length > 0
+                errorText ||= String(error?.error?.message ?? error?.message ?? "").slice(0, 500)
+                outputStarted = hasResponseOutput(error)
               }
-              // 没有开启主动探测时，真实请求里的“只支持 Chat Completions”
-              // 也能说明该模型不能带工具；记下来，下次刷新模型清单时生效。
-              if (!toolProbeEnabled && requestModel && requestCredential &&
-                  /only supports chat completions|does not support (tool|function)|tool[_ ]?call[s]? (is |are )?not (supported|available)|tools? (is |are )?not (supported|available|allowed)/i.test(errorText)) {
-                await toolProbeStore.set(baseUrl, requestCredential, requestModel, false)
-                await toolProbeStore.flush()
+              // 真实请求明确拒绝工具时记下来，下次刷新模型清单时生效（带 tag）。
+              // 只认 toolScope（同源 POST 且真的带工具）、未输出且无轮次反馈的失败帧；
+              // 不从成功正文（含 output_text）、非工具请求、其他接口或临时错误推断。
+              if (toolScope && !outputStarted && !feedback && !fetched.redirected && res.status !== 200) {
+                const learnFailure = failure ?? recoveryFailureFromText(errorText)
+                if (learnFailure && rejectsToolCalls(learnFailure, res.status) &&
+                    !/does not support tools with JSON mode|tool_choice|not supported by any configured account|parallel tool calls/i.test(String(learnFailure.message ?? ""))) {
+                  await rememberProbe(await probeCacheStore(magpieDir), toolScope, false)
+                }
               }
               // 缓冲流在零输出时中断：先在同一个账号上重试一次，别让 magpie
               // 把这次瞬时中断记成 502 并让账号休息。缓冲区里没有发出的内容，
@@ -2502,7 +2710,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 streamRetried = true
                 continue
               }
-              if (canFallbackUa && clientNotAllowed && !outputStarted) {
+              if (canFallbackUa && clientNotAllowed && !nonInteractiveClientRejected && !outputStarted && !incompleteError) {
                 uaRetried = true
                 headers.set("user-agent", DEFAULT_UA)
                 if (res.body) await res.body.cancel().catch(() => {})
@@ -2536,10 +2744,10 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   const retry = normalizeResponsesBody(originalText, limits)
                   const packed = JSON.parse(retry).input
                   const packedUsers = countUserInputs(packed, { includeToolResults: !limits.userInputOnly })
-                  if (retry !== serialized && Array.isArray(packed) &&
-                      (!isTurnLimit(limits.maxTurns) || packedUsers <= limits.maxTurns) &&
-                      (limits.maxModelTurns === undefined || countResponsesModelTurns(packed) <= limits.maxModelTurns) &&
-                      (feedback.metric !== "model" || countResponsesModelTurns(packed) < sentModels)) {
+                  if (Array.isArray(packed) &&
+                      (feedback.metric !== "model" || countResponsesModelTurns(packed) < sentModels ||
+                        (retry !== serialized && countResponsesModelTurns(packed) <= (limits.maxModelTurns ?? Infinity))) &&
+                      (!isTurnLimit(limits.maxTurns) || packedUsers <= limits.maxTurns)) {
                     turnRetried = true
                     serialized = retry
                     body = encode(retry)
@@ -2547,13 +2755,28 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     continue
                   }
                 }
-                // 打包重试已用完（或打包后仍超预算）且仍被上游以轮次拒绝：
-                // 转成零输出 502，让路由组换到不限轮数成员。
+                // 打包重试已用完且仍被上游以轮次拒绝才转走；本轮打包确实
+                // 减少了条目（relative to 原始历史）时保留原拒绝语义，让上层
+                // 按已学习预算继续。无法安全打包（条目未减少）时才转 502。
+                // 第二轮 sentModels 是第一次打包后的条目数（90），currentModels
+                // 是第二次打包后的条目数（39）——都相对原始 105 已减少。
+                // 是否转走以「相对原始历史条目数未减少」为准，并叠加用户轮次超限。
                 if (turnLimitedSite && routeAwayLongSessions && !outputStarted) {
-                  if (res.body) await res.body.cancel().catch(() => {})
-                  return turnLimitRoutedAwayResponse(site.name, "上游已拒绝本次会话的轮次，打包后仍无法继续")
+                  const limits = await packingOptions()
+                  const currentModels = countResponsesModelTurns(JSON.parse(serialized).input)
+                  const originalModels = countResponsesModelTurns(JSON.parse(originalText).input)
+                  const overPreset = isTurnLimit(presetModelTurns) && currentModels > presetModelTurns
+                  const stillOverUsers = isTurnLimit(limits.maxTurns) &&
+                    countUserInputs(JSON.parse(serialized).input, { includeToolResults: !limits.userInputOnly }) > limits.maxTurns
+                  const reduced = currentModels < originalModels
+                  if (!historyPacking || overPreset || stillOverUsers || !reduced) {
+                    if (res.body) await res.body.cancel().catch(() => {})
+                    return turnLimitRoutedAwayResponse(site.name, "上游已拒绝本次会话的轮次，打包后仍无法继续")
+                  }
                 }
               }
+              if ((canRecover || canRetryLoop) && feedback === undefined && !outputStarted && !incompleteError && failure &&
+                  await recover({ ...failure, status: failure.status ?? res.status }, res)) continue
               return res
             }
           },
@@ -2565,7 +2788,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
       id: site.id,
       async models(provider, { auth } = {}) {
         const key = apiKeyOf(auth)
-        if (!key) return provider.models
+        if (!key) return fallbackModels(provider.models)
         const ua = pickUserAgent(null, userAgent)
         const token = String(panelTokenOf(auth) ?? "").trim()
 
@@ -2634,7 +2857,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     { apiId: entryId, name, rate: g.rate, baseUrl, reasoning: spec !== undefined },
                   )
                   out[entryId] = entry
-                  toolProbes.push({ id, key: gkey, entry })
+                  toolProbes.push({ entry, key: gkey, group: g })
                   if (!modelGroup.has(id)) modelGroup.set(id, g.id)
                 }
               }
@@ -2648,22 +2871,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
 
               // 各分组可能连接不同上游，同名模型也必须用各自的 key 探测。
               // 没开主动探测时仍读取已有/运行时学到的缓存结果。
-              await mapWithLimit(toolProbes, 4, async ({ id, key: pkey, entry }) => {
-                const cached = await toolProbeStore.get(baseUrl, pkey, id)
-                if (cached !== undefined) {
-                  if (cached !== null) setToolSupport(entry, cached)
-                  return
-                }
-                if (!toolProbeEnabled) return
-                const value = await probeToolSupport(baseUrl, pkey, id, ua)
-                if (value === null) {
-                  await toolProbeStore.set(baseUrl, pkey, id, null)
-                  return
-                }
-                await toolProbeStore.set(baseUrl, pkey, id, value)
-                setToolSupport(entry, value)
-              })
-              await toolProbeStore.flush()
+              await applyToolSupport(toolProbes, ua)
 
               const modelGroups = Object.fromEntries(modelGroup)
               groupRoutes.set(key, { groupKeys, modelGroups })
@@ -2684,20 +2892,19 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             headers: { authorization: `Bearer ${key}`, "user-agent": ua },
             signal: AbortSignal.timeout(15000),
           })
-          if (!res.ok) return provider.models
+          if (!res.ok) return fallbackModels(provider.models)
           const body = await res.json()
-          if (!Array.isArray(body?.data)) return provider.models
+          if (!Array.isArray(body?.data)) return fallbackModels(provider.models)
           data = body.data
         } catch {
-          return provider.models
+          return fallbackModels(provider.models)
         }
 
         const out = {}
-        const ids = []
+        const toolProbes = []
         for (const row of data) {
           const id = row?.id
           if (!id || id.startsWith("gpt-image")) continue
-          ids.push(id)
           const spec = MODELS[id] ?? CLAUDE_OPUS_MODELS[id]
           const groupId = cache?.models?.[id] ?? cache?.primary
           const group = groupId ? cache?.groups?.[String(groupId)] : null
@@ -2719,27 +2926,13 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             { apiId: id, name, rate: group?.rate, baseUrl, reasoning: spec !== undefined },
           )
           out[id] = entry
+          toolProbes.push({ entry, key, group })
         }
 
         // 逐个实测工具调用能力（缓存 6 小时）。探测失败就保持原值。
         // 探测是真请求，一次最多几个并发，别把网关打出限流。
         // 没开主动探测时仍读取已有/运行时学到的缓存结果。
-        await mapWithLimit(ids, 4, async (id) => {
-          const cached = await toolProbeStore.get(baseUrl, key, id)
-          if (cached !== undefined) {
-            if (cached !== null) setToolSupport(out[id], cached)
-            return
-          }
-          if (!toolProbeEnabled) return
-          const probed = await probeToolSupport(baseUrl, key, id, ua)
-          if (probed === null) {
-            await toolProbeStore.set(baseUrl, key, id, null)
-            return
-          }
-          await toolProbeStore.set(baseUrl, key, id, probed)
-          setToolSupport(out[id], probed)
-        })
-        await toolProbeStore.flush()
+        await applyToolSupport(toolProbes, ua)
 
         return out
       },

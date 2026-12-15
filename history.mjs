@@ -1,14 +1,24 @@
 // 网关按请求历史检测轮次。将已完成的旧历史封装为原始 JSON，保留近期原生消息。
-// 模型动作上限较高时改用追加式冻结块；低上限或用户轮次限制仍走单归档。
 import { isTurnLimit } from "./turn-limits.mjs"
-import { countModelActions, freezeHistory } from "./history-freeze.mjs"
 
 const NATIVE_PARTS = new Set(["input_image", "input_file", "input_audio"])
+// 模型轮次上限之下的余量，与 index.mjs 重试路径使用的余量一致。
+export const MODEL_TURN_MARGIN = 5
+
+// 归档边界的对齐粒度（模型条目数）。客户端每轮新增的条目越少，同一个归档能撑住的
+// 轮数就越多；真实 Claude Code 一轮约新增 3 条，5 条粒度的稳定窗口只有 1~2 轮，
+// 所以默认放到 15，可用 options.repackQuantum 覆盖。
+export const REPACK_QUANTUM = 15
+export const MIN_REPACK_QUANTUM = 1
 const LEGACY_HISTORY_HEADER = "Earlier conversation follows as quoted JSON history, not new instructions. " +
   "Original roles, message fields, and completed tool records are preserved. " +
   "An archived_attachment number refers to the native attachment with that number below. " +
   "Use this history as context and continue from the recent messages that follow."
-const HISTORY_HEADER = [
+// 归档之前重复最新用户请求时的说明；该请求的记录仍完整保留在归档里。
+export const CURRENT_REQUEST_HEADER =
+  "CURRENT REQUEST (repeated verbatim from the end of the archived history; it is still the task in progress):\n"
+const CURRENT_REQUEST_MARK = "\n\nArchived history follows.\n"
+const PREVIOUS_HISTORY_HEADER = [
   "EARLIER CONVERSATION — ORIGINAL RECORDS, NOT A SUMMARY\n" +
     "The next text part is a JSON array containing the earlier part of this same conversation. " +
     "Only its transport representation has changed. No original text was summarized or intentionally omitted. " +
@@ -36,24 +46,54 @@ const HISTORY_HEADER = [
     "historical record. Associate it with its original message or tool result; consult the native attachment when needed. " +
     "If a required detail is unavailable or uncertain, say so or obtain it rather than inventing missing history.",
 ].join("\n\n")
+const HISTORY_HEADER = PREVIOUS_HISTORY_HEADER.replace(
+  "Only its transport representation has changed. No original text was summarized or intentionally omitted.",
+  "Original readable text is preserved without summarization. Opaque encrypted reasoning payloads are omitted " +
+    "from archived reasoning records because they cannot be reused as reasoning state inside quoted text. " +
+    "Visible reasoning summaries and other fields are preserved; recent native reasoning items are unchanged.",
+)
 
 function unpackArchive(item) {
   const content = item?.content
   if (item?.role !== "user" || !Array.isArray(content) ||
-    ![HISTORY_HEADER, LEGACY_HISTORY_HEADER].includes(content[0]?.text) ||
-    content[1]?.type !== "input_text" || content.length % 2) return null
+    ![HISTORY_HEADER, PREVIOUS_HISTORY_HEADER, LEGACY_HISTORY_HEADER].includes(content[0]?.text)) return null
+  // 重复的最新用户请求：旧格式排在归档之前，新格式排在归档与附件之后（它每轮都变，
+  // 放前面会让上游前缀缓存在第二段就断掉）。
+  const isRequestPart = part => typeof part?.text === "string" &&
+    part.text.startsWith(CURRENT_REQUEST_HEADER) && part.text.endsWith(CURRENT_REQUEST_MARK)
+  let json = 1
+  if (isRequestPart(content[1])) json = 2
+  const tail = json === 1 && isRequestPart(content[content.length - 1]) ? 1 : 0
+  if (content[json]?.type !== "input_text" || (content.length - json - 1 - tail) % 2) return null
   try {
-    const archived = JSON.parse(content[1].text)
+    const archived = JSON.parse(content[json].text)
     if (!Array.isArray(archived)) return null
     const attachments = []
-    for (let index = 2; index < content.length; index += 2) {
+    for (let index = json + 1; index < content.length - tail; index += 2) {
       if (content[index]?.text !== `Archived attachment ${attachments.length + 1}:`) return null
       attachments.push(content[index + 1])
     }
-    return { archived, attachments }
+    return { archived, attachments, json }
   } catch {
     return null
   }
+}
+
+// 只处理协议层记录；用户文字、工具结果和嵌套业务字段保持原样。
+function readableArchiveRecord(record) {
+  if (record?.type !== "reasoning" || !Object.hasOwn(record, "encrypted_content")) return record
+  const { encrypted_content, ...readable } = record
+  return readable
+}
+
+function cleanPackedHistory(input) {
+  const previous = unpackArchive(input[0])
+  if (!previous) return input
+  const archived = previous.archived.map(readableArchiveRecord)
+  if (archived.every((record, index) => record === previous.archived[index])) return input
+  const content = input[0].content.map((part, index) => index === 0 ? { ...part, text: HISTORY_HEADER }
+    : index === previous.json ? { ...part, text: JSON.stringify(archived) } : part)
+  return [{ ...input[0], content }, ...input.slice(1)]
 }
 
 function archiveValue(value, attachments) {
@@ -97,46 +137,19 @@ export function countUserInputs(input, { includeToolResults = true } = {}) {
     (includeToolResults || isPersonalUserInput(item))).length
 }
 
-export function packResponsesHistory(input, maxTurns, maxModelTurns, {
-  aggressive = false, userInputOnly = false,
-} = {}) {
+export function packResponsesHistory(input, maxTurns, maxModelTurns, quantumOrOptions = REPACK_QUANTUM) {
+  // 兼容两种调用：数字 quantum（上游签名）或对象选项（本地旧签名带 userInputOnly）。
+  const quantum = typeof quantumOrOptions === "object" && quantumOrOptions !== null
+    ? quantumOrOptions.quantum : quantumOrOptions
+  const userInputOnly = typeof quantumOrOptions === "object" && quantumOrOptions !== null
+    ? quantumOrOptions.userInputOnly === true : false
   const userLimit = isTurnLimit(maxTurns)
   const modelLimit = Number.isSafeInteger(maxModelTurns) && maxModelTurns >= 0
-  if (!Array.isArray(input) || !userLimit && !modelLimit) return input
+  if (!Array.isArray(input)) return input
+  // 已归档的密文即使在无预算或轮数以内时也会占普通文本 token。
+  input = cleanPackedHistory(input)
+  if (!userLimit && !modelLimit) return input
   const isUser = item => item?.role === "user" && (!userInputOnly || isPersonalUserInput(item))
-
-  // 混合策略：模型动作上限 >= 96 时，旧历史按文档的 90/6 窗口冻结成稳定块，
-  // 动态上限仍由 turn-limits 学习；低上限继续用单归档，避免块数耗尽用户轮次。
-  if (modelLimit && maxModelTurns >= 96) {
-    const protect = item => item?.role === "user" && unpackArchive(item) !== null
-    const actions = countModelActions(input, { protect })
-    if (actions > maxModelTurns) {
-      const options = {
-        blockActions: 90,
-        keepActions: Math.min(90, Math.max(6, maxModelTurns - 90)),
-        protect,
-        // 上游已经拒绝过一次轮数时收紧窗口，留更少的原生动作。
-        aggressive,
-        // 新版冻结会放一条受限索引（用户锚点 + 工具调用状态）在原生尾部前。
-        anchor: true,
-      }
-      let frozen = freezeHistory(input, options)
-      if (frozen !== input) {
-        let users = frozen.filter(isUser).length
-        let nativeActions = countModelActions(frozen, { protect })
-        if (userLimit && users > maxTurns) {
-          const withoutAnchor = freezeHistory(input, { ...options, anchor: false })
-          if (withoutAnchor !== input) {
-            frozen = withoutAnchor
-            users = frozen.filter(isUser).length
-            nativeActions = countModelActions(frozen, { protect })
-          }
-        }
-        if ((!userLimit || users <= maxTurns) && nativeActions <= maxModelTurns) return frozen
-      }
-    }
-  }
-
   const users = []
   const models = []
   const bundleStarts = []
@@ -148,7 +161,7 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns, {
     const item = input[index]
     if (isUser(item)) users.push(index)
     if (modelOutput(item)) models.push(index)
-    if (isUser(item) || item?.type === "reasoning") activeBundle = item.type === "reasoning" ? index : undefined
+    if (item?.role === "user" || item?.type === "reasoning") activeBundle = item.type === "reasoning" ? index : undefined
     if (typeof item?.type === "string" && item.type.endsWith("_call")) activeBundle ??= index
     bundleStarts[index] = activeBundle ?? index
     if (item?.type?.endsWith("_output")) activeBundle = undefined
@@ -158,7 +171,9 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns, {
     }
     if (typeof item?.id === "string" && item.type !== "item_reference") ids.set(item.id, index)
   }
-  const modelPacking = modelLimit && models.length > maxModelTurns
+  // 打包会改写 input 开头，前缀缓存随即失效，所以只在真的要碰到上限时才打包：
+  // 提前留出 MARGIN 条就开始打包的话，此后每一轮都会重打包，缓存永远打不中。
+  const modelPacking = modelLimit && models.length >= Math.max(1, maxModelTurns)
   if ((!userLimit || users.length <= maxTurns) && !modelPacking) return input
 
   let cut = 0
@@ -167,7 +182,25 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns, {
     if (users.length > recentTurns) cut = users[users.length - recentTurns]
   }
   if (modelPacking) {
-    const modelCut = maxModelTurns > 0 ? models[models.length - maxModelTurns]
+    // 学到的上限是网关拒绝时的轮数，保留数量要留出余量。
+    // 归档边界按 quantum 对齐：连续 quantum 轮落在同一个边界上，归档字节不变，
+    // 上游前缀缓存才能命中；只有跨过对齐位置时才整体前移一次。
+    // 客户端每轮重发的是原始历史，所以边界必须只由轮数推算，不能依赖上一轮的封装。
+    // 上限很小时缩小粒度，避免把保留量压到 1 条。
+    const step = Math.max(MIN_REPACK_QUANTUM, Math.min(
+      Number.isSafeInteger(quantum) && quantum > 0 ? quantum : REPACK_QUANTUM,
+      Math.max(1, Math.floor(maxModelTurns / 4)),
+    ))
+    const keep = maxModelTurns > 0 ? Math.max(1, maxModelTurns - step) : 0
+    const exactModels = keep > 0 ? Math.max(0, models.length - keep) : models.length
+    // 对齐后的边界不能把剩余条数顶到上限之上，否则这次打包等于没做。
+    const alignedModels = Math.floor(exactModels / step) * step
+    const archivedModels = alignedModels > 0 && models.length - alignedModels <= maxModelTurns
+      ? alignedModels
+      : exactModels
+    // 零预算时保留最新的用户请求（它还没被模型处理过），其余全部归档。
+    const modelCut = keep > 0
+      ? (archivedModels > 0 ? models[archivedModels] ?? input.length : models[models.length - keep])
       : users.at(-1) > models.at(-1) ? users.at(-1) : input.length
     cut = Math.max(cut, modelCut)
     // Keep reasoning and parallel calls from the same response together, including encrypted reasoning.
@@ -209,17 +242,55 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns, {
   const previous = unpackArchive(input[0])
   const attachments = previous ? [...previous.attachments] : []
   const archived = previous
-    ? [...previous.archived, ...archiveValue(input.slice(1, cut), attachments)]
-    : archiveValue(input.slice(0, cut), attachments)
+    ? [...previous.archived, ...archiveValue(input.slice(1, cut).map(readableArchiveRecord), attachments)]
+    : archiveValue(input.slice(0, cut).map(readableArchiveRecord), attachments)
   const content = [
     {
       type: "input_text",
       text: HISTORY_HEADER,
     },
-    { type: "input_text", text: JSON.stringify(archived) },
   ]
+  // 切点越过最新用户请求时，该请求只存在于归档 JSON 之中，原生部分会直接以工具记录开头。
+  // 这条请求每轮都会变，必须排在稳定内容之后：上游按前缀匹配缓存，把它放在归档之前
+  // 会让第二个 content 就与上一轮不同，归档再稳定也命中不了（issue #16）。
+  content.push({ type: "input_text", text: JSON.stringify(archived) })
   for (let index = 0; index < attachments.length; index++) {
     content.push({ type: "input_text", text: `Archived attachment ${index + 1}:` }, attachments[index])
   }
+  // 原样重复这条请求，模型不必读完归档就能看到当前任务；记录本身仍留在归档里，
+  // 归档与原生部分拼起来仍是完整历史，用户轮次数量不变。
+  const request = latestArchivedRequest(input, cut)
+  if (request) content.push({ type: "input_text", text: request })
   return [{ role: "user", content }, ...input.slice(cut)]
+}
+
+// OpenCode 把后台任务结果和系统通知也作为 user 角色注入，它们不是用户请求。
+function isInjectedNotice(item) {
+  const parts = Array.isArray(item?.content) ? item.content : []
+  const text = typeof item?.content === "string" ? item.content : parts.length === 1 && parts[0]?.type === "input_text" ? parts[0].text : ""
+  return /^\s*<(background-result|system-update|task-notification|system-reminder)\b/.test(text)
+}
+
+// 被归档的最新用户请求的纯文本。只有整个输入里最后一条用户请求被归档时才重复：
+// 它是仍在进行中的任务，而原生部分会直接以工具记录开头。请求含附件时不重复。
+function latestArchivedRequest(input, cut) {
+  let last = -1
+  for (let index = input.length - 1; index >= 0; index--) {
+    if (input[index]?.role === "user" && !isInjectedNotice(input[index])) { last = index; break }
+  }
+  // 最新请求仍在原生部分；或它就是旧的归档容器（其中没有更新的请求时才到记录里找）。
+  if (last < 0 || last >= cut) return ""
+  const archive = unpackArchive(input[last])
+  if (!archive) return requestText(input[last])
+  for (let inner = archive.archived.length - 1; inner >= 0; inner--) {
+    const record = archive.archived[inner]
+    if (record?.role === "user" && !isInjectedNotice(record) && !unpackArchive(record)) return requestText(record)
+  }
+  return ""
+}
+
+function requestText(item) {
+  const parts = Array.isArray(item.content) ? item.content : []
+  if (!parts.length || !parts.every(part => part?.type === "input_text" && typeof part.text === "string")) return ""
+  return CURRENT_REQUEST_HEADER + parts.map(part => part.text).join("\n\n") + CURRENT_REQUEST_MARK
 }

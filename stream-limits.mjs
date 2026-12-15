@@ -1,7 +1,21 @@
 import { parseTurnFeedback } from "./turn-limits.mjs"
+import { hasResponseOutput, recoveryFailure } from "./recovery.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
 const MAX_BUFFER_BYTES = 24 * 1024 * 1024
+
+// 仅恢复模式忽略明确的空壳。任何工具调用、非空内容或未知事件都立即停止预读。
+function emptyPrelude(type, payload) {
+  if (type === "response.output_item.added") {
+    const item = payload?.item
+    return item?.type === "message" && Array.isArray(item.content) && item.content.length === 0
+  }
+  if (["response.content_part.added", "response.reasoning_summary_part.added", "response.reasoning_part.added"].includes(type)) {
+    const part = payload?.part
+    return ["output_text", "summary_text", "reasoning_text"].includes(part?.type) && part.text === ""
+  }
+  return false
+}
 
 class StreamLimits {
   decoder = new TextDecoder()
@@ -16,6 +30,12 @@ class StreamLimits {
   errorCode
   errorText = ""
   failed = false
+  failure
+  initialFailure
+
+  constructor(recovery = false) {
+    this.recovery = recovery
+  }
 
   push(chunk, final = false) {
     this.text += this.decoder.decode(chunk, { stream: !final })
@@ -39,12 +59,18 @@ class StreamLimits {
       if (!type && oversized) type = /"type"\s*:\s*"([^"]+)"/.exec(head)?.[1]
       // Responses 一般以 response.completed 结束；有的网关只发 [DONE]。
       const doneMark = data.trim() === "[DONE]" || lines.some(line => line.trim() === "data: [DONE]")
-      if (type === "response.failed" || type === "error") {
+      const failure = this.recovery ? recoveryFailure(payload, type) : undefined
+      if (!this.started && hasResponseOutput(payload)) this.started = true
+      if (!this.started && !this.ended && (type === "response.failed" || type === "error")) {
+        this.initialFailure = failure ?? recoveryFailure(payload, type)
+      }
+      if (type === "response.failed" || type === "error" || failure) {
         this.failed = true
         const error = payload?.response?.error ?? payload?.error ?? payload
         const code = typeof error?.code === "string" ? error.code
           : /"code"\s*:\s*"([^"]+)"/.exec(head)?.[1]
         if (typeof code === "string") this.errorCode = code
+        if (failure) this.failure = failure
         const rawMessage = typeof error?.message === "string" ? error.message
           : typeof error === "string" ? error
             : /"message"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head)?.[1]
@@ -58,9 +84,11 @@ class StreamLimits {
         this.ended = true
       } else if (type === "response.completed" || type === "response.incomplete" || doneMark) {
         this.ended = true
-      } else if (type && type !== "response.created" && type !== "response.in_progress" && type !== "ping") {
+        this.failure = undefined
+      } else if (type && type !== "response.created" && type !== "response.in_progress" && type !== "ping" &&
+          !(this.recovery && emptyPrelude(type, payload))) {
         this.started = true
-      } else if (oversized) {
+      } else if (oversized && !this.recovery) {
         this.started = true
       }
       if (payload?.response?.output?.length) this.started = true
@@ -73,18 +101,24 @@ class StreamLimits {
 }
 
 // Only the short stream prelude is held. Once output is available, every byte is forwarded in order.
-export async function inspectStreamTurnLimit(response, onLimit, { peek = true, startupTimeoutMs = 1000 } = {}) {
+export async function inspectStreamTurnLimit(response, onLimit, { peek = true, startupTimeoutMs = 1000, recovery = false, onFailure } = {}) {
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
     return { response }
   }
   const reader = response.body.getReader()
-  const scanner = new StreamLimits()
+  const scanner = new StreamLimits(recovery)
   const prefix = []
   let pending
   let finished = false
   let bytes = 0
   let observed
   const remember = async () => {
+    // 即使没有预读，转发过程中遇到的首个失败帧也能更新模型能力，不触发重放。
+    if (scanner.initialFailure) {
+      const failure = scanner.initialFailure
+      scanner.initialFailure = undefined
+      try { await onFailure?.(failure) } catch {}
+    }
     if (scanner.feedback === undefined) return
     const signature = JSON.stringify(scanner.feedback)
     if (signature === observed) return
@@ -129,6 +163,8 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   const feedback = peek && !scanner.started ? scanner.feedback : undefined
   const errorCode = peek && !scanner.started ? scanner.errorCode : undefined
   const errorText = peek && !scanner.started ? scanner.errorText : ""
+  // 只暴露尚未输出任何内容的开头错误；晚到的错误照常转发，不重放工具。
+  const failure = peek && !scanner.started && scanner.ended ? scanner.failure : undefined
   if (feedback !== undefined) observed = JSON.stringify(feedback) // The caller records this before deciding whether to retry.
   else await remember()
   let index = 0
@@ -173,7 +209,7 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   })
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
   for (const name of ["url", "redirected", "type"]) Object.defineProperty(wrapped, name, { value: response[name] })
-  return { response: wrapped, limit, feedback, errorCode, errorText, failed: scanner.failed }
+  return { response: wrapped, limit, feedback, errorCode, errorText, failed: scanner.failed, ...(recovery ? { failure } : {}) }
 }
 
 // Read a Responses SSE stream to its end before the caller sees a byte.

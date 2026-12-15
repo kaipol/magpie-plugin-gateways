@@ -313,7 +313,8 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 
 | 预设 | 实际发送的 UA |
 | --- | --- |
-| `opencode`（默认） | `opencode/1.19.6` |
+| `opencode`（默认） | `opencode/2.5.0` |
+| `deepseek` | `deepseek-harness/0.4.4` |
 | `claude` | `claude-cli/2.1.327 (external, cli)` |
 | `cline` | `Cline/3.0.74` |
 | `cursor` | `Cursor/1.0.3` |
@@ -328,9 +329,22 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 不选时的行为：
 
 - 上游 agent 自带的 UA 若在白名单里就**原样保留**（例如 Claude Code 的
-  `claude-cli/2.1.327 (external, cli)`），网关看到的仍是真实客户端；
-- 否则替换成默认的 `opencode/1.19.6`；
-- 若选中的 UA 被网关 403 拒绝（`client_not_allowed`），插件自动用默认 UA 重试一次。
+  `claude-cli/2.1.327 (external, cli)` 或 Codex CLI 的 `codex_cli_rs/0.177.4`），网关看到的仍是真实客户端；
+- 否则替换成默认的 `opencode/2.5.0`，满足网关要求的最低版本；
+- 若选中的 UA 被网关 403 拒绝（`client_not_allowed` 或中文「仅支持最新交互式官方编程客户端」），插件自动用默认 UA 重试一次；
+- 若网关明确说明不支持无头批处理，插件不会换客户端身份重试；需改用其允许的交互式客户端。
+- `gpt-6.3-astra` 是例外：模型请求和工具能力探测固定使用 `codex_cli_rs/0.177.4`，不受入站 UA 或 `userAgent` 覆盖影响；这条路径不会再回退成 OpenCode。
+
+#### 默认 UA 会被单独拉黑
+
+白名单和版本号都满足，不等于放行：上游会按具体 UA 字符串拦截。2026-12-14 实测同一个
+`gpt-6.3-astra` 请求只改 UA：`opencode/2.4.5`（旧默认值）回 403「仅支持最新交互式官方
+编程客户端使用…」，`opencode/2.5.0`、`deepseek-harness/0.4.4`、`Cursor/1.0.3` 回 200。
+默认值不能长期钉在一个版本上；当前默认值已提到 `opencode/2.5.0`。自选 `userAgent`
+时请挑当前实测可用的新版本，不要沿用旧版本号。KEY RUO 与星驰共用此门禁，同一修复对两者生效。
+
+注意：`insufficient dedicated balance for this group` 也是 403，但那是分组专属额度为 0，
+换 UA 无解，与客户端门禁无关。
 
 Claude 模型走 Anthropic Messages。星驰只放行系统提示里带 Claude Code 身份的 Claude 请求
 （实测与 UA、请求头无关），所以发往星驰的 Claude 请求如果没有带，插件会在 Messages 的
@@ -564,9 +578,12 @@ Magpie 三项的响应头及对应的用量记录均确认服务商为 `xingchi`
 | 选项 | 默认值 | 用途 |
 | --- | --- | --- |
 | `historyPacking` | `true` | 在原会话内合并较早的原文；无需 Codex 钩子。 |
-| `presetTurnLimits` | `true` | 使用站点已知的模型轮数上限提前压缩（星驰 100、KEY RUO 105，均留 5 轮余量）。设为 `false` 后只按上游报错动态学习。 |
+| `presetTurnLimits` | `true` | 使用站点已知的模型轮数上限提前压缩（星驰 100、KEY RUO 105，归档按 `repackQuantum` 对齐留余量）。设为 `false` 后只按上游报错动态学习。 |
+| `repackQuantum` | `15` | 归档边界对齐粒度（模型条目）。粒度越大同一归档撑得越久、前缀缓存命中更久；实际上限为预算的 1/4。 |
 | `routeAwayLongSessions` | `true` | 路由区分：限轮数供应商上打包后仍超预算、或关打包撞限时，零输出 502 让路由组换不限轮数成员。设为 `false` 后恢复原样透传轮次错误。仅影响启用轮次限制的供应商。 |
-| `toolProbe` | `false` | 主动工具能力探测。默认关闭，不会为探测额外发请求；真实请求遇到“只支持 Chat Completions”会记录并沿用。设为 `true` 时对所有站点主动探测。 |
+| `upstreamRecovery` | `false` | 上游故障有界恢复（仅同源 GPT POST /responses 且未交付输出前重试临时错误/loop/连接级失败；默认仅 loop 与连接级失败各补一次）。设为 `true` 时临时错误最多再试两次、总退避 ≤15 秒。 |
+| `autoProvisionKeys` | `false`（星驰） | 登录时是否创建/改绑分组 key。星驰默认关闭（只复用已绑分组的现成 key），显式 `true` 才创建；其余站点默认开启，显式 `false` 可关。 |
+| `toolProbe` / `probeToolCapabilities` | `false` | 主动工具能力探测。默认关闭，不会为探测额外发请求；真实请求遇到“只支持 Chat Completions”会记录并沿用。设为 `true` 时对符合条件分组主动探测（跳过专属余额与倍率>1 分组）。 |
 | `bufferChatflowsStream` | `true` | ChatflowsAI 先读完整个回复再交给 magpie；星驰只对 max 推理档这样做。上游 200 后中断时保持零输出并返回可切换错误；代价是首字延迟到整段完成。关闭后全部恢复边读边转发，但已输出的中断无法再换供应商。 |
 | `codexAutoHandoff` | `false` | 通过下方的 Codex 钩子自动创建续接会话。 |
 | `codexAutoOpen` | `true` | 交接完成后在 Codex 桌面端打开新会话；仅在自动续接开启时作用。 |

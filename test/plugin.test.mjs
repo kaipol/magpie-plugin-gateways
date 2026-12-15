@@ -294,7 +294,7 @@ test("resolvePanelApiKey 优先挑现有 key，没有就新建", async () => {
         { status: 200 },
       )
     }
-    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")).toBe("sk-old")
+    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("sk-old")
     expect(calls).toHaveLength(1)
 
     // 列表为空 → 新建一把（先问一次可用分组）
@@ -308,7 +308,7 @@ test("resolvePanelApiKey 优先挑现有 key，没有就新建", async () => {
       }
       return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
     }
-    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")).toBe("sk-new")
+    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("sk-new")
   } finally {
     globalThis.fetch = original
   }
@@ -661,7 +661,7 @@ test("新建 key 必须带分组：没分组的 key 要先补上", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")
+    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)
     expect(key).toBe("sk-fixed")
     // 是 PUT 补分组，不是新建
     expect(calls.some((c) => c.startsWith("PUT") && c.includes("/keys/47165"))).toBe(true)
@@ -692,7 +692,7 @@ test("新建 key 时带上 group_id", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")
+    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)
     expect(key).toBe("sk-new")
     expect(body.group_id).toBe(7)
   } finally {
@@ -714,7 +714,7 @@ test("已有绑好分组的 key 直接用，不新建", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")).toBe("sk-good")
+    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("sk-good")
     expect(calls.some((c) => c.includes("/groups/available"))).toBe(false)
   } finally {
     globalThis.fetch = original
@@ -786,10 +786,10 @@ test("usage 钩子认新版 /v1/usage：顶层余额 + 累计消费 + 今日消�
     expect(usage.plan).toBe("钱包余额")
     // 顶层余额：magpie 记进 balance-history.json，账号卡片据此画走势图
     expect(usage.balance).toBe("297.45 USD")
-    // 钱包制没有真实额度：不造假配额，累计消费单独显示，余额由顶层 balance 展示
-    expect(usage.windows.some((w) => w.name === "额度")).toBe(false)
-    const spent = usage.windows.find((w) => w.name === "累计消费")
-    expect(spent.display).toBe("42.50 USD")
+    // 星驰钱包制额度 = 已用 /（余额+累计消费），与上游一致。
+    const quota = usage.windows.find((w) => w.name === "额度")
+    expect(quota).toBeDefined()
+    expect(quota.display).toContain("42.50 / 339.95 USD")
     const today = usage.windows.find((w) => w.name === "今日消费")
     expect(today.display).toContain("5.10 USD")
     expect(today.display).toContain("98 次请求")
@@ -1069,7 +1069,7 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1")
+    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1", "", true)
     expect(groups.length).toBe(2)
     expect(groupKeys["3"]).toBe("sk-old")
     expect(groupKeys["4"]).toBe("sk-new-4")
@@ -1101,8 +1101,8 @@ test("面板 API Key 翻页后复用第二页的现有分组 key", async () => {
         : [{ id: 2, group_id: 6, status: "active", key: "fixture-existing" }]
       return Response.json({ code: 0, data: { page, page_size: 1, total: 2, pages: 2, items } })
     }
-    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1")
-    const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1")
+    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1", true)
+    const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1", "", true)
     expect(writes).toEqual([])
     expect(pages).toEqual([1, 2, 1, 2])
     expect(key).toBe("fixture-existing")
@@ -1141,8 +1141,8 @@ for (const failure of ["HTTP 503", "业务错误", "重复页", "缺少列表", 
         }
         return Response.json({ code: 0, data: firstPage })
       }
-      const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1")
-      const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1")
+      const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1", true)
+      const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1", "", true)
       expect(writes).toEqual([])
       expect(key).toBe("")
       expect(groupKeys).toEqual({})
@@ -1172,7 +1172,7 @@ test("面板 API Key 并发显式登录每组只创建一把", async () => {
       }
       return Response.json({ code: 0, data: { items } })
     }
-    const plugin = await XingchiPlugin({}, {})
+    const plugin = await XingchiPlugin({}, { autoProvisionKeys: true })
     const method = plugin.auth.methods.find((m) => m.label.startsWith("Xingchi 网页令牌"))
     const results = await Promise.all(["fixture-token-one", "fixture-token-two"].map(
       (accessToken) => method.authorize({ accessToken }),
@@ -1499,7 +1499,10 @@ test("真实请求遇到只支持 Chat Completions 时记住该模型不带工�
     const client = await plugin.auth.loader(async () => auth)
     const response = await client.fetch("https://api.xingchiapi.com/v1/responses", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "runtime-tool-learn", input: "hi", stream: false }),
+      body: JSON.stringify({
+        model: "runtime-tool-learn", input: "hi", stream: false,
+        tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }],
+      }),
     })
     expect(response.status).toBe(400)
     expect(responses).toBe(1)
@@ -1539,9 +1542,9 @@ test("星驰工具探测结果写入磁盘，重建插件后不再重测", async
     // 磁盘缓存命中，重建插件不再发探测请求。
     expect(probes).toBe(1)
     const files = await readdir(directory)
-    expect(files).toContain("magpie-tool-probes.json")
-    const cache = JSON.parse(await readFile(join(directory, "magpie-tool-probes.json"), "utf8"))
-    expect(Object.values(cache.probes)).toHaveLength(1)
+    expect(files).toContain("xingchi-tool-probes.json")
+    const cache = JSON.parse(await readFile(join(directory, "xingchi-tool-probes.json"), "utf8"))
+    expect(Object.values(cache.entries)).toHaveLength(1)
   } finally {
     globalThis.fetch = original
     await rm(directory, { recursive: true, force: true })
