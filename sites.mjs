@@ -47,6 +47,9 @@ export const SITES = Object.freeze({
       statusPath: "/api/checkin/status",
       claimPath: "/api/checkin",
     }),
+    // 上游按会话限制模型回复轮数：实测提示「当前会话模型已回复 100 轮，达到上限」。
+    // 打包时由 repackQuantum 对齐留出余量，在触顶前提前压缩历史。
+    turnLimit: Object.freeze({ unit: "model", max: 100 }),
     // 有签到：额度刷新时顺带补签。
     autoCheckin: true,
   }),

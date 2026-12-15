@@ -446,6 +446,45 @@ test("新站 SSE 模型上限：ChatflowsAI 不按模型轮数重试，OmniAI �
   })
 })
 
+test("OmniAI 按 100 轮模型上限预设提前压缩，无需先失败一次", async () => {
+  const sent = []
+  await withFetch(async (url, init) => {
+    expect(String(url)).toBe(`${SITES.omniai.baseUrl}/responses`)
+    sent.push(countResponsesModelTurns(JSON.parse(init.body).input))
+    return Response.json({ status: "completed", output: [] })
+  }, async () => {
+    const plugin = await OmniAIPlugin({})
+    const client = await plugin.auth.loader(async () => account(SITES.omniai))
+    // 110 轮对话 = 219 个模型条目，超过预设 100；首次发送前就应压缩。
+    const response = await send(client, conversation(110))
+    expect(response.status).toBe(200)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toBeLessThan(100)
+  })
+})
+
+test("OmniAI 的 100 轮预设与学习值并存：学到更紧上限后按更紧预算打包", async () => {
+  await withDirectory(async directory => {
+    const sent = []
+    await withFetch(async (url, init) => {
+      expect(String(url)).toBe(`${SITES.omniai.baseUrl}/responses`)
+      const models = countResponsesModelTurns(JSON.parse(init.body).input)
+      sent.push(models)
+      return models > 30 ? Response.json({ error: {
+        code: "session_turn_limit_exceeded", max_model_turns: 30, message: "model turn limit",
+      } }, { status: 400 }) : Response.json({ status: "completed", output: [] })
+    }, async () => {
+      const plugin = await OmniAIPlugin({ directory })
+      const client = await plugin.auth.loader(async () => account(SITES.omniai))
+      // 预设 100 打包后约 95 条，仍高于 mock 的 30：报错后按学到的 25 再压缩。
+      expect((await send(client, conversation(110))).status).toBe(200)
+      expect(sent[0]).toBeLessThan(100)
+      expect(sent[1]).toBeLessThanOrEqual(30)
+      expect(await readFile(join(directory, "xingchi-turn-limits.json"), "utf8")).not.toContain("fixture-shared-key")
+    })
+  })
+})
+
 test("续接按供应商和模型分组查询，兼容旧版合并账号并隔离星驰同 key 的观察值", async () => {
   await withDirectory(async directory => {
     const cache = createTurnLimitCache(directory)
