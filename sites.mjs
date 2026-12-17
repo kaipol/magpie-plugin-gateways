@@ -126,8 +126,9 @@ export const SITES = Object.freeze({
     name: "AGI",
     baseUrl: "https://api.duduplus.cv/v1",
     panelSite: "https://api.duduplus.cv",
-    // 只有供应商、余额与计费，没有签到活动；不启用轮次学习与历史封装。
-    conversationLimits: false,
+    // 没有签到活动；上游按会话限制模型回复轮数（实测提示 105 轮）。
+    // 与 KEY RUO 同口径：把已知上限交给打包器提前压缩，并学习更紧的反馈。
+    turnLimit: Object.freeze({ unit: "model", max: 105 }),
     panelUsageAuthoritative: true,
   }),
   keyruo: Object.freeze({

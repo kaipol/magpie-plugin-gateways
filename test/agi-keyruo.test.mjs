@@ -93,31 +93,62 @@ test("AGI 与 KEY RUO 的签到接口返回未开放", async () => {
   }
 })
 
-test("AGI 不学习轮次也不压缩历史", async () => {
+test("AGI 按 105 轮上限提前压缩，并识别上游的模型轮数报错", async () => {
   await withDirectory(async directory => {
     const sent = []
     await withFetch(async (url, init) => {
       expect(String(url)).toBe(`${SITES.agi.baseUrl}/responses`)
-      sent.push(JSON.parse(init.body))
-      return Response.json({ error: {
-        code: "session_turn_limit_exceeded", message: "当前会话已满 20 轮对话",
+      const input = JSON.parse(init.body).input
+      const assistants = input.filter(item => item?.role === "assistant").length
+      sent.push(assistants)
+      if (assistants > 50) return Response.json({ error: {
+        code: "invalid_request_error",
+        message: "当前会话模型已回复 105 轮，达到上限。",
       } }, { status: 400 })
+      return Response.json({ status: "completed", output: [] })
     }, async () => {
-      const plugin = await AGIPlugin({ directory }, { historyPacking: true })
+      const plugin = await AGIPlugin({ directory })
       const client = await plugin.auth.loader(async () => accounts.agi)
       const response = await client.fetch(`${SITES.agi.baseUrl}/responses`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          model: "gpt-6.1-sol", input: conversation(25),
+          model: "gpt-6.1-sol", input: conversation(106),
           store: true, previous_response_id: "old-response",
         }),
       })
-      expect(response.status).toBe(400)
-      expect(sent.length).toBe(1)
-      expect(userCount(sent[0].input)).toBe(25)
-      expect(sent[0].store).toBe(false)
-      expect(sent[0].previous_response_id).toBeUndefined()
-      expect(await readdir(directory)).not.toContain("xingchi-turn-limits.json")
+      expect(response.status).toBe(200)
+      // 首次按预设 105 打包（对齐后约 90 条）；收到 rejectedAt 报错后按学到的 45 预算再打包。
+      expect(sent[0]).toBeLessThanOrEqual(100)
+      expect(sent.length).toBeGreaterThanOrEqual(2)
+      expect(sent.at(-1)).toBeLessThan(sent[0])
+      expect(await readdir(directory)).toContain("xingchi-turn-limits.json")
+    })
+  })
+})
+
+test("AGI 学习更紧的轮次上限并压缩历史", async () => {
+  await withDirectory(async directory => {
+    const sent = []
+    await withFetch(async (url, init) => {
+      expect(String(url)).toBe(`${SITES.agi.baseUrl}/responses`)
+      const body = JSON.parse(init.body)
+      sent.push(userCount(body.input))
+      if (userCount(body.input) > 10) return Response.json({ error: {
+        code: "session_turn_limit_exceeded", message: "当前会话已满 10 轮对话",
+      } }, { status: 400 })
+      return Response.json({ status: "completed", output: [] })
+    }, async () => {
+      const plugin = await AGIPlugin({ directory })
+      const client = await plugin.auth.loader(async () => accounts.agi)
+      for (let round = 0; round < 2; round++) {
+        const response = await client.fetch(`${SITES.agi.baseUrl}/responses`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "gpt-6.1-sol", input: conversation(21) }),
+        })
+        expect(response.status).toBe(200)
+      }
+      expect(sent).toEqual([21, 6, 6])
+      expect(await readdir(directory)).toContain("xingchi-turn-limits.json")
     })
   })
 })

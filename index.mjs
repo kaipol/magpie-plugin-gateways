@@ -3045,11 +3045,11 @@ export const QingxiangPlugin = (input, options = {}) =>
 export const OpenMindsPlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.openminds)
 
-// AGI（api.duduplus.cv）：没有签到，不启用轮次学习与历史封装。
+// AGI（api.duduplus.cv）：没有签到；按 105 个模型轮数上限学习并打包历史。
 export const AGIPlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.agi)
 
-// KEY RUO（api.keyruo.com）：没有签到，不启用轮次学习与历史封装。
+// KEY RUO（api.keyruo.com）：没有签到；按 105 个模型轮数上限学习并打包历史。
 export const KeyRuoPlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.keyruo)
 

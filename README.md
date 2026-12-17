@@ -16,7 +16,7 @@
 | JarvisAI | <https://jarvisai.to> | <https://jarvisai.to> |
 
 十个站点共用 Responses 协议适配、余额读取与签到处理（AGI、KEY RUO 没有签到活动，OpenMinds 为每日领取）；动态对话限制只用于需要的站点，
-Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 关闭轮次学习与历史封装；KEY RUO 启用自适应的轮数学习与历史封装。下面带日期的线上实测记录来自星驰，
+Apifuli、Apikey Casa、轻享AI、OpenMinds 与 JarvisAI 关闭轮次学习与历史封装；AGI 与 KEY RUO 启用自适应的轮数学习与历史封装。下面带日期的线上实测记录来自星驰，
 不代表其他站点也已完成真实账号验证；各站点的具体模型、分组、签到活动及轮次上限以上游返回为准。
 
 网关是 OpenAI Responses 兼容的编程客户端网关，只放行已知的编程客户端；插件负责
@@ -54,8 +54,8 @@ magpie plugin add ./magpie-plugin-xingchi
 
 每个供应商都有浏览器登录、API key 和网页令牌三种方式；账号、额度、签到、
 分组模型列表和请求转发都只属于该供应商。同一邮箱在不同站点是两个独立账号，互不覆盖。
-Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 只适配签到/余额和常规供应商能力，
-**不使用对话轮次学习与历史封装**；KEY RUO 使用自适应的轮次学习与历史封装。
+Apifuli、Apikey Casa、轻享AI、OpenMinds 与 JarvisAI 只适配签到/余额和常规供应商能力，
+**不使用对话轮次学习与历史封装**；AGI 与 KEY RUO 使用自适应的轮次学习与历史封装。
 
 浏览器登录会打开对应站点的 `/login`，每次使用独立的临时 profile。网页令牌格式
 与下文相同，需从对应站点获取；只有 API key 时选择该供应商的「API key」方式。
@@ -68,8 +68,8 @@ Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 只适配签到/
 `xingchi` 会按账号里的站点标记路由，无需重新登录；新账号请使用各自的供应商。
 
 动态轮次和模型回复预算继续按实际网关、key 和模型分别缓存，分组缓存也按站点隔离。
-ChatflowsAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 不写这些观察值，
-请求始终带原始历史发送，也不做本地轮次拒绝；KEY RUO 与其他启用轮次学习的站点一样写入观察值。Codex 续接钩子会读取各供应商账号和实际模型分组的观察值。
+ChatflowsAI、Apifuli、Apikey Casa、轻享AI、OpenMinds 与 JarvisAI 不写这些观察值，
+请求始终带原始历史发送，也不做本地轮次拒绝；AGI、KEY RUO 与其他启用轮次学习的站点一样写入观察值。Codex 续接钩子会读取各供应商账号和实际模型分组的观察值。
 
 ## 三种登录方式
 
@@ -377,7 +377,7 @@ Claude 的 `max` 不套用 GPT 的 `preserveMax`/`xhigh` 规则。
 
 #### 会话轮次限制
 
-本节只适用于启用该能力的供应商。**Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI 与 JarvisAI 不参与**：插件不读取也不写入它们的轮次观察值，
+本节只适用于启用该能力的供应商。**Apifuli、Apikey Casa、轻享AI、OpenMinds 与 JarvisAI 不参与**：插件不读取也不写入它们的轮次观察值，
 不封装历史、不因超限重试，请求按原始历史发送（仍会做 `store`、`previous_response_id`
 和 system/developer 角色等协议改写）。
 
@@ -391,6 +391,8 @@ Claude 的 `max` 不套用 GPT 的 `preserveMax`/`xhigh` 规则。
 - KEY RUO 带一个模型轮数预设 105：上游报错为“当前会话模型已回复 105 轮，达到上限”。
   该站也可能把这类错误报成 `invalid_request_error`，插件会按消息里的
   中英文轮数措辞识别并学习。
+- AGI 带一个模型轮数预设 105：上游报错同为“当前会话模型已回复 105 轮，达到上限”。
+  与 KEY RUO 同样按 105 轮提前打包，并从 `invalid_request_error` 消息里学习更紧的上限。
 - 预设是冷启动预算：一旦上游给出更紧的轮数反馈，学习值优先；学习值到期后回落到预设。
   不想使用预设时把插件选项 `presetTurnLimits` 设为 `false`，只按上游报错动态学习。
 - 上限未知或缓存过期时，发送原始历史。收到明确的 `session_turn_limit_exceeded` 后，
@@ -407,8 +409,8 @@ Claude 的 `max` 不套用 GPT 的 `preserveMax`/`xhigh` 规则。
   1.5s / 3s / 5s 的短退避重试（见下文“Too many pending requests”一节）。
 - 流式请求只预读至首个输出事件，最多等待一秒、检查 64 KiB。开头的明确超限可以重试；
   流已经开始转发后，只更新下一次请求的观察值，保留当前的失败事件，不重放已输出的内容或工具调用。
-- **路由区分**：限轮数供应商（星驰、OmniAI、KEY RUO）与不限轮数供应商
-  （ChatflowsAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI）分开处理。在限轮数
+- **路由区分**：限轮数供应商（星驰、OmniAI、AGI、KEY RUO）与不限轮数供应商
+  （ChatflowsAI、Apifuli、Apikey Casa、轻享AI、OpenMinds）分开处理。在限轮数
   供应商上，原文能打包压进预算的长会话照常提前打包发送；打包后仍超预算（含未完成工具
   调用无法安全打包、关闭 `historyPacking` 直接撞限）时，在调用上游之前就返回零输出 502
   （错误码 `turn_limit_routed_away`），让 magpie 路由组直接换到不限轮数成员，不再把
@@ -592,7 +594,7 @@ Magpie 三项的响应头及对应的用量记录均确认服务商为 `xingchi`
 | 选项 | 默认值 | 用途 |
 | --- | --- | --- |
 | `historyPacking` | `true` | 在原会话内合并较早的原文；无需 Codex 钩子。 |
-| `presetTurnLimits` | `true` | 使用站点已知的模型轮数上限提前压缩（星驰 100、OmniAI 100、KEY RUO 105，归档按 `repackQuantum` 对齐留余量）。设为 `false` 后只按上游报错动态学习。 |
+| `presetTurnLimits` | `true` | 使用站点已知的模型轮数上限提前压缩（星驰 100、OmniAI 100、AGI 105、KEY RUO 105，归档按 `repackQuantum` 对齐留余量）。设为 `false` 后只按上游报错动态学习。 |
 | `repackQuantum` | `15` | 归档边界对齐粒度（模型条目）。粒度越大同一归档撑得越久、前缀缓存命中更久；实际上限为预算的 1/4。 |
 | `routeAwayLongSessions` | `true` | 路由区分：限轮数供应商上打包后仍超预算、或关打包撞限时，零输出 502 让路由组换不限轮数成员。设为 `false` 后恢复原样透传轮次错误。仅影响启用轮次限制的供应商。 |
 | `upstreamRecovery` | `false` | 上游故障有界恢复（仅同源 GPT POST /responses 且未交付输出前重试临时错误/loop/连接级失败；默认仅 loop 与连接级失败各补一次）。设为 `true` 时临时错误最多再试两次、总退避 ≤15 秒。 |

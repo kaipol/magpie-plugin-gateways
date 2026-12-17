@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- AGI 改为启用对话轮次限制，并设置 105 个模型轮数的预设（上游实际提示“当前会话模型已回复 105 轮，达到上限”）：此前 AGI 被当作不限轮数站点，不压缩历史、也不学习轮次反馈，长会话会直接撞上游上限。现在与 KEY RUO 同口径提前打包、从 `invalid_request_error` 消息识别轮数并路由区分。
 - GPT/Codex 模型（所有 `gpt-*` 与 `codex-*`，不再只限 `gpt-6.3-astra`）的 Responses 请求和工具能力探测统一使用当前 Codex CLI 身份：入站 UA 为 `codex_cli_rs/<版本>` 且不低于 `0.178.0` 时原样保留，否则改用 `codex_cli_rs/0.178.0`。此前 GPT-6.2 Sol 等模型仍以默认 `opencode/2.5.0` 发出，被星驰回 403「本站 OpenAI 模型仅支持最新官方交互式编程客户端使用，请升级客户端至最新版本后重试」。这些路径不再回退成 OpenCode。
 - ChatflowsAI / OmniAI 的 Sub2API `gateway_queue_full` 429（`Too many pending requests, please retry later`）改为零输出短退避重试：同一账号等待 1.5s / 3s / 5s 后重试（最多 3 次），重试用尽或已输出内容时原样返回 429 交给路由组；普通 429 限流不重试。
 - 区分直连星驰与经 Magpie 转换的 Chat 请求，补充 `chat_completions_disabled` 的排障步骤（#19）。
