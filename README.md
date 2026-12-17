@@ -276,15 +276,18 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
 
 ### 1. User-Agent 白名单
 
-网关按 UA 的**第一段**（`/` 之前）判定客户端。实测规则：
+网关按 UA 的**第一段**（`/` 之前）判定客户端，并对 Codex 和 OpenCode 检查最低版本。实测规则：
 
-- 只看第一段，版本号不参与校验（`opencode/任意版本` 都放行，`zzz/1.0` 被拒）；
+- Codex CLI 需 `>= 0.150`，OpenCode 需 `>= 2.0`；
 - 大小写不敏感（`OPENCODE/1.0` 与 `opencode/1.0` 都放行）；
 - 必须是 `<token>/…` 的形式，单独的 `opencode` 被拒。
 
-实测放行的 token：
+星驰当前提示支持 Codex Desktop / Codex CLI（CLI 版本需 `>= 0.150`），以及 OpenCode
+（需 `>= 2.0`）。Codex CLI 的请求标识使用 `codex_cli_rs/<版本>`，插件会保留该 UA。
 
-`claude-cli`、`claude-code`、`opencode`、`omp`、`pi`、`cline`、`cursor`、`trae`、
+已确认的客户端 token：
+
+`claude-cli`、`claude-code`、`codex_cli_rs`、`opencode`、`omp`、`pi`、`cline`、`cursor`、`trae`、
 `qoder`、`minis`、`zcode`、`hermes`、`hermes-agent`、`workbuddy`、
 `deepseek-harness`、`kilo-code`、`roo-code`
 
@@ -293,9 +296,6 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
 ```json
 {"error":{"code":"client_not_allowed","message":"本站仅支持编程客户端使用：…"}}
 ```
-
-网关自报的支持列表（Codex、Kilo、Roo、Copilot、Grok）与实际放行集**不一致**：
-`codex_cli_rs`、`kilo`、`roo`、`copilot`、`grok-cli` 实测都被 403 拒绝。
 
 #### 选 UA
 
@@ -307,6 +307,9 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
 
 # 或完整的 UA 字符串
 magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (external, cli)"}'
+
+# Codex CLI（下面的版本号应和本机 `codex --version` 一致）
+magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.178.0"}'
 ```
 
 可用预设：
@@ -329,11 +332,11 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 不选时的行为：
 
 - 上游 agent 自带的 UA 若在白名单里就**原样保留**（例如 Claude Code 的
-  `claude-cli/2.1.327 (external, cli)` 或 Codex CLI 的 `codex_cli_rs/0.177.4`），网关看到的仍是真实客户端；
+  `claude-cli/2.1.327 (external, cli)` 或 Codex CLI 的 `codex_cli_rs/0.178.0`），网关看到的仍是真实客户端；
 - 否则替换成默认的 `opencode/2.5.0`，满足网关要求的最低版本；
 - 若选中的 UA 被网关 403 拒绝（`client_not_allowed` 或中文「仅支持最新交互式官方编程客户端」），插件自动用默认 UA 重试一次；
 - 若网关明确说明不支持无头批处理，插件不会换客户端身份重试；需改用其允许的交互式客户端。
-- `gpt-6.3-astra` 是例外：模型请求和工具能力探测固定使用 `codex_cli_rs/0.177.4`，不受入站 UA 或 `userAgent` 覆盖影响；这条路径不会再回退成 OpenCode。
+- 所有 `gpt-*` 和 `codex-*` 模型的请求与工具能力探测统一保留入站 Codex CLI UA；没有可识别的 Codex UA 时使用当前最新版 `codex_cli_rs/0.178.0`。这些路径不受 `userAgent` 覆盖影响，也不会回退成 OpenCode。GPT-6.2 Sol 在 2026-12-15 开始拒绝旧默认客户端身份。
 
 #### 默认 UA 会被单独拉黑
 
@@ -342,6 +345,12 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 编程客户端使用…」，`opencode/2.5.0`、`deepseek-harness/0.4.4`、`Cursor/1.0.3` 回 200。
 默认值不能长期钉在一个版本上；当前默认值已提到 `opencode/2.5.0`。自选 `userAgent`
 时请挑当前实测可用的新版本，不要沿用旧版本号。KEY RUO 与星驰共用此门禁，同一修复对两者生效。
+
+#### GPT 与 Codex 模型的客户端身份
+
+网关会拒绝过期 Codex UA。插件对所有 `gpt-*` 和 `codex-*` 的普通请求、分组请求和工具探测统一采用当前 Codex CLI 身份。入站 UA 低于 `0.178.0` 时更新到该版本，较新版本原样保留。模型列表接口没有具体模型 ID，仍使用通用 UA。
+
+在当前本地 Magpie 路由中，GPT/Codex 模型由插件统一设置出站 Codex CLI 身份。若网关明确拒绝无头模式或账号环境，插件不会尝试通过冒充其他身份绕过限制。
 
 注意：`insufficient dedicated balance for this group` 也是 403，但那是分组专属额度为 0，
 换 UA 无解，与客户端门禁无关。

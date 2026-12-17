@@ -126,7 +126,7 @@ test("带内置服务端工具的请求不重发", async () => {
   })
 })
 
-test("网关统一的中文客户端拒绝仍会换身份重试一次", async () => {
+test("所有 GPT 模型的客户端拒绝均使用当前 Codex 身份且不回退", async () => {
   const seen = []
   await withFetch(async (_url, init) => {
     seen.push(new Headers(init.headers).get("user-agent"))
@@ -139,7 +139,6 @@ test("网关统一的中文客户端拒绝仍会换身份重试一次", async ()
       body: JSON.stringify({ model: "gpt-6.1-sol", input: "ping", max_output_tokens: 16 }),
     })
     expect(response.status).toBe(403)
-    expect(seen).toHaveLength(2)
-    expect(seen[1]).not.toBe("codex_cli_rs/0.177.4")
+    expect(seen).toEqual(["codex_cli_rs/0.178.0"])
   })
 })

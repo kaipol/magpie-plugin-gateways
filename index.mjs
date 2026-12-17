@@ -3,14 +3,13 @@
 //
 // 三个网关特性必须在这里处理：
 //
-// 1) UA 白名单：网关按 User-Agent 的第一段（"/" 之前）判定客户端，只放行
-//    真实的编程客户端。实测规则：
-//      - 只看第一段，版本号不参与校验（opencode/任意版本都放行，zzz/ 拒绝）；
+// 1) UA 白名单与客户端身份：网关按 User-Agent 的第一段（"/" 之前）判定客户端，
+//    只放行真实的编程客户端，并会拒绝过期客户端身份：
 //      - 大小写不敏感（OPENCODE/1.0 与 opencode/1.0 都放行）；
-//      - 必须是 "<token>/..." 的形式，单独的 opencode 被拒。
-//    网关自报的支持列表（Codex、Kilo、Roo、Copilot、Grok 等）与实际放行集
-//    不一致——codex_cli_rs、kilo、roo、copilot、grok-cli 实测都被 403 拒绝。
-//    Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝。
+//      - 必须是 "<token>/..." 的形式，单独的 opencode 被拒；
+//      - Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝；
+//      - GPT/Codex 模型（gpt-*、codex-*）需要当前 Codex CLI 身份
+//        （codex_cli_rs，>= 0.178.0），不能用旧的通用 UA。
 //    所以每次请求都要显式带一个放行的客户端 token；上游 agent 自带的 UA
 //    若已在名单里就保留，否则换成 UA_PRESETS 里的默认项。
 //
@@ -82,8 +81,7 @@ const UA_PRESETS = {
 
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
-const CODEX_UA = "codex_cli_rs/0.177.4"
-const CODEX_CLIENT_MODELS = new Set(["gpt-6.3-astra"])
+const CODEX_UA = "codex_cli_rs/0.178.0"
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
@@ -835,11 +833,24 @@ function pickUserAgent(current, override) {
 
 function requiresCodexClient(model) {
   const id = String(model ?? "").trim().replace(/^xingchi\//i, "").replace(GROUP_MARK, "").toLowerCase()
-  return CODEX_CLIENT_MODELS.has(id)
+  return id.startsWith("gpt-") || id.startsWith("codex-")
+}
+
+function hasCurrentCodexUserAgent(userAgent) {
+  const versionPattern = /^codex_cli_rs\/(\d+)\.(\d+)\.(\d+)/i
+  const current = String(userAgent ?? "").match(versionPattern)
+  const minimum = CODEX_UA.match(versionPattern)
+  if (!current) return false
+  for (let index = 1; index < current.length; index++) {
+    const difference = Number(current[index]) - Number(minimum[index])
+    if (difference !== 0) return difference > 0
+  }
+  return true
 }
 
 function requestUserAgent(model, current, override) {
-  return requiresCodexClient(model) ? CODEX_UA : pickUserAgent(current, override)
+  if (!requiresCodexClient(model)) return pickUserAgent(current, override)
+  return hasCurrentCodexUserAgent(current) ? current : CODEX_UA
 }
 
 // 插件的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
@@ -1531,7 +1542,7 @@ export const _internal = {
   UA_PRESETS,
   DEFAULT_UA,
   CODEX_UA,
-  CODEX_CLIENT_MODELS,
+  hasCurrentCodexUserAgent,
 }
 
 // 只缓冲 Responses 的 SSE。Chat Completions 用 [DONE] 结束，现有扫描器

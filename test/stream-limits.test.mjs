@@ -293,7 +293,7 @@ test("HTTP 400 SSE 无可用轮数时不等待 EOF，失败帧保持完整", asy
   })
 })
 
-test("关闭封装时，明确的 HTTP 403 SSE UA 拒绝仍能回退一次", async () => {
+test("GPT 模型的 HTTP 403 SSE 客户端拒绝保留 Codex 身份", async () => {
   const uas = []
   await withFetch((_body, init) => {
     uas.push(new Headers(init.headers).get("user-agent"))
@@ -301,10 +301,10 @@ test("关闭封装时，明确的 HTTP 403 SSE UA 拒绝仍能回退一次", asy
       : response(completed)
   }, async () => {
     const loader = await client({ historyPacking: false, userAgent: "claude" })
-    expect(await (await send(loader, 2)).text()).toBe(completed)
-    expect(uas).toHaveLength(2)
-    expect(uas[0]).toStartWith("claude-cli/")
-    expect(uas[1]).toStartWith("opencode/")
+    const result = await send(loader, 2)
+    expect(result.status).toBe(403)
+    expect(await result.text()).toContain("client_not_allowed")
+    expect(uas).toEqual(["codex_cli_rs/0.178.0"])
   })
 })
 

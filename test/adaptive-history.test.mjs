@@ -356,22 +356,21 @@ test("routeAwayLongSessions 关闭时上游轮次拒绝原样透传", async () =
   })
 })
 
-test.each([true, false])("UA 回退与轮次重试分别只执行一次，UA 先拒绝=%s", async uaFirst => {
+test.each([true, false])("GPT 请求保持 Codex 身份，UA 拒绝后仍只允许一次轮次重试：%s", async uaFirst => {
   const sent = []
   await withFetch((_url, init, body) => {
     const ua = new Headers(init.headers).get("user-agent")
     const users = userCount(body.input)
     sent.push({ ua, users })
     const uaError = () => Response.json({ error: { code: "client_not_allowed" } }, { status: 403 })
-    if (uaFirst && !ua.startsWith("opencode/")) return uaError()
+    if (uaFirst) return uaError()
     if (users > 20) return exceeded(20)
-    if (!ua.startsWith("opencode/")) return uaError()
-    return Response.json({ output: [] })
+    return uaError()
   }, async () => {
-    expect((await send(await loader({ userAgent: "claude" }), 21)).status).toBe(200)
-    expect(sent.map(item => item.users)).toEqual(uaFirst ? [21, 21, 16] : [21, 16, 16])
-    expect(sent).toHaveLength(3)
-    expect(sent.at(-1).ua).toStartWith("opencode/")
+    const response = await send(await loader({ userAgent: "claude" }), 21)
+    expect(response.status).toBe(403)
+    expect(sent.map(item => item.users)).toEqual(uaFirst ? [21] : [21, 16])
+    expect(sent.every(item => item.ua === "codex_cli_rs/0.178.0")).toBe(true)
   })
 })
 

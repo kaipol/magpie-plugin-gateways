@@ -37,6 +37,8 @@ const {
   ensureGroupKeys,
   UA_PRESETS,
   DEFAULT_UA,
+  requiresCodexClient,
+  hasCurrentCodexUserAgent,
 } = _internal
 
 test("uaToken 只取斜杠前的客户端名", () => {
@@ -50,8 +52,124 @@ test("uaToken 只取斜杠前的客户端名", () => {
 test("白名单内的 UA 保留，其余替换成默认客户端", () => {
   expect(pickUserAgent("claude-cli/2.0.0")).toBe("claude-cli/2.0.0")
   expect(pickUserAgent("cursor/1.0")).toBe("cursor/1.0")
+  expect(pickUserAgent("codex_cli_rs/0.177.4 (Windows; x86_64)")).toBe("codex_cli_rs/0.177.4 (Windows; x86_64)")
   expect(pickUserAgent("Bun/1.4.2")).toBe(DEFAULT_UA)
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
+  expect(DEFAULT_UA).toBe("opencode/2.5.0")
+})
+
+test.each([
+  "gpt-5.6-sol",
+  "gpt-5.4-mini",
+  "gpt-5.3-codex-spark",
+  "gpt-6.2-sol",
+  "gpt-6.3-astra",
+  "codex-auto-review",
+  "xingchi/gpt-6.1-terra-g4",
+])("所有 GPT/Codex 家族模型都走最新 Codex 身份：%s", model => {
+  expect(requiresCodexClient(model)).toBe(true)
+})
+
+test.each(["claude-opus-5-5", "deepseek-chat", undefined])("非 GPT/Codex 模型保留常规客户端策略：%s", model => {
+  expect(requiresCodexClient(model)).toBe(false)
+})
+
+test.each([
+  ["codex_cli_rs/0.178.0", true],
+  ["codex_cli_rs/0.178.0 (Windows; x86_64)", true],
+  ["codex_cli_rs/0.179.0", true],
+  ["codex_cli_rs/0.177.4 (Windows; x86_64)", false],
+  ["codex_cli_rs/0.177.99", false],
+  ["opencode/2.5.0", false],
+  [undefined, false],
+])("只有达到当前版本的 Codex UA 才原样保留：%s", (ua, current) => {
+  expect(hasCurrentCodexUserAgent(ua)).toBe(current)
+})
+
+test("GPT 请求保留或更新为当前 Codex UA，不使用全局 UA 覆盖", async () => {
+  const original = globalThis.fetch
+  const seen = []
+  try {
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("user-agent"))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({}, { userAgent: "claude" })
+    const loader = await plugin.auth.loader(async () => ({
+      type: "api",
+      key: "gpt-codex-identity-key",
+      metadata: { groupKeys: { 4: "gpt-codex-group-key" } },
+    }))
+    const request = (model, ua) => loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(ua ? { "user-agent": ua } : {}) },
+      body: JSON.stringify({ model, input: "ping" }),
+    })
+    for (const model of ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.3-astra-g4", "codex-auto-review"]) {
+      expect((await request(model)).status).toBe(200)
+    }
+    expect((await request("gpt-6.2-sol", "codex_cli_rs/0.177.4 (Windows; x86_64)")).status).toBe(200)
+    expect((await request("gpt-6.2-sol", "codex_cli_rs/0.178.0 (Windows; x86_64)")).status).toBe(200)
+    expect(seen).toEqual([
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0",
+      "codex_cli_rs/0.178.0 (Windows; x86_64)",
+    ])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test.each(["gpt-6.3-astra", "gpt-6.2-sol"])("%s 的客户端拒绝不降级成 OpenCode", async model => {
+  const original = globalThis.fetch
+  const seen = []
+  const rejection = { error: { code: "client_not_allowed", message: "client_not_allowed" } }
+  try {
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("user-agent"))
+      return Response.json(rejection, { status: 403 })
+    }
+    const plugin = await XingchiPlugin({}, { userAgent: "omp" })
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "gpt-rejected-key" }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, input: "ping" }),
+    })
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual(rejection)
+    expect(seen).toEqual(["codex_cli_rs/0.178.0"])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("非 GPT 模型的 UA 被拒后仍回退到默认 UA 一次", async () => {
+  const original = globalThis.fetch
+  const seen = []
+  try {
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get("user-agent"))
+      if (seen.length === 1) {
+        return Response.json({ error: { message: "本站仅支持编程客户端使用" } }, { status: 403 })
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({}, { userAgent: "claude" })
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "non-gpt-ua-key" }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "test-model", input: "ping" }),
+    })
+    expect(response.status).toBe(200)
+    expect(seen).toEqual(["claude-cli/2.1.327 (external, cli)", "opencode/2.5.0"])
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("显式配置的 UA 优先", () => {
