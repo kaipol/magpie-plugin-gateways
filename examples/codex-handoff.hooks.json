@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"D:/Projects/magpie-plugin-xingchi/scripts/codex-handoff.mjs\" magpie --all-projects",
+            "command": "node \"D:/Projects/magpie-plugin-gateways/scripts/codex-handoff.mjs\" magpie --all-projects",
             "timeout": 120
           }
         ]

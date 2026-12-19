@@ -1,4 +1,4 @@
-# magpie-plugin-xingchi
+# magpie-plugin-gateways
 
 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 与 JarvisAI 编程网关的 magpie / OpenCode 供应商插件。
 
@@ -25,7 +25,7 @@ Apifuli、Apikey Casa、轻享AI、OpenMinds 与 JarvisAI 关闭轮次学习与�
 ## 安装
 
 ```sh
-magpie plugin add kaipol/magpie-plugin-xingchi      # 从 GitHub 装
+magpie plugin add kaipol/magpie-plugin-gateways      # 从 GitHub 装
 magpie plugin login xingchi                        # 或 chatflowsai / omniai / apifuli / apikey-casa / qingxiang / openminds / agi / keyruo / jarvisai
 magpie provider test xingchi                       # 冒烟
 magpie quota                                       # 看额度
@@ -34,7 +34,7 @@ magpie quota                                       # 看额度
 也可以把仓库克隆下来就地加载：
 
 ```sh
-magpie plugin add ./magpie-plugin-xingchi
+magpie plugin add ./magpie-plugin-gateways
 ```
 
 插件向 Magpie 提供十个**独立供应商**，分别登录、分别保存账号：
@@ -265,7 +265,7 @@ JarvisAI 福利签到（`/perks/` 页面背后的接口，同样直接返回 JSO
 网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」：
 
 ```sh
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
+magpie plugin options magpie-plugin-gateways '{"userAgent":"claude"}'
 ```
 
 可用预设：`opencode`（默认）、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo`，
@@ -303,13 +303,13 @@ UA 就是「用哪个客户端身份访问网关」，所以插件把它做成�
 
 ```sh
 # 预设名（客户端名 + 该客户端的真实版本格式）
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
+magpie plugin options magpie-plugin-gateways '{"userAgent":"claude"}'
 
 # 或完整的 UA 字符串
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (external, cli)"}'
+magpie plugin options magpie-plugin-gateways '{"userAgent":"claude-cli/2.1.327 (external, cli)"}'
 
 # Codex CLI（下面的版本号应和本机 `codex --version` 一致）
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.178.0"}'
+magpie plugin options magpie-plugin-gateways '{"userAgent":"codex_cli_rs/0.178.0"}'
 ```
 
 可用预设：

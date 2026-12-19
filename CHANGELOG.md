@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 (2026-12-19)
 
-本节汇总尚未发布的改动。
+### Changed
+
+- npm 包名与 GitHub 仓库更名为 `magpie-plugin-gateways`（原 `magpie-plugin-xingchi`），并在 GitHub 仓库打上 `magpie-plugin` topic，以便 Magpie 将其作为仓库插件列出。
 
 ### Fixed
 
