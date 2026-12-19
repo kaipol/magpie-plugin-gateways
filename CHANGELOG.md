@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.1 (2026-12-19)
+
+### Fixed
+
+- 原 fork 的 issue/PR #2：所有钱包制站点（不止星驰）都构造带 `amount` / `limit` 的「额度」窗口（已用 = 累计消费，总量 = 余额 + 累计消费），避免非星驰站点被 magpie 判为「剩余额度未知」。
+- 参考 PR #1 补齐面板 key 生命周期保护：主 key 从面板消失或被禁用时标记 `primaryKeyInvalid`、保留仍可用的分组 key，并在 loader 拒绝回落到失效主 key（503 `primary_key_unavailable`，`X-Magpie-Sign-In: kept/expired`）；usage 跳过网关读取并继续显示面板数据与 `signIn` 状态。
+- 分组清单 / key 清单读取失败或结构异常时不再当作空账号清空路由，保留上次分组路由与模型映射，也不回落主 key。
+- 未收录模型只采用上游明确给出的 token 限制字段，不再虚构 128000/32768 上下文/输出限制；`max_tokens` 不当作上下文窗口。
+- 旧版 OpenCode UA（`< 2.4`）自动替换为默认 `opencode/2.5.0`，新增 `codex` UA 预设；缓冲流保留 `started` 状态，避免已有输出的流被当作零输出重试。
+
 ## 0.13.0 (2026-12-19)
 
 ### Changed

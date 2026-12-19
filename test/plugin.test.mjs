@@ -1386,9 +1386,8 @@ for (const panelSession of [false, true]) {
         expect(entry.reasoning).toBe(supportsReasoning)
         expect(entry.capabilities.reasoning).toBe(supportsReasoning)
         expect(Object.keys(entry.variants)).toEqual(supportsReasoning ? ["low", "medium", "high", "xhigh", "max"] : [])
-        expect(entry.limit).toEqual(id.startsWith("claude-opus-")
-          ? { context: 1000000, output: 128000 }
-          : { context: 128000, output: 32768 })
+        if (id.startsWith("claude-opus-")) expect(entry.limit).toEqual({ context: 1000000, output: 128000 })
+        else expect(entry.limit).toBeUndefined()
       }
     } finally {
       globalThis.fetch = original

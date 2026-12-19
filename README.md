@@ -123,12 +123,12 @@ Cloudflare Turnstile 挡着，程序化提交会被拒（`turnstile verification
  Please contact the administrator to assign it to a group.","type":"permission_error"}}
 ```
 
-浏览器登录时插件会自己处理这件事：
+登录与模型刷新时插件的 key 处理规则：
 
 1. 先看面板里现有的 key，**只挑已经绑定分组的**；
-2. 没有的话，从 `/api/v1/groups/available` 取一个可用分组；
-3. 如果有一把插件自己建的（名字是 `magpie`）没绑分组，给它补上分组；
-4. 都没有就新建一把，**并且带上 `group_id`**。
+2. 默认只复用已有 key，不创建也不会改绑；显式开启 `autoProvisionKeys: true` 后，没有可用 key 时才从 `/api/v1/groups/available` 取一个可用分组，补绑名为 `magpie` 的未分组 key，或新建一把并带上 `group_id`；
+3. 主 key 在面板中消失或被禁用时，模型刷新会保留仍可用的分组 key，并在后续请求中拒绝回落到失效主 key（返回 503 `primary_key_unavailable`，响应头 `X-Magpie-Sign-In: kept` 表示仍有可用分组 key，`expired` 表示全部失效）；额度卡片仍读取面板数据，并标记 `signIn` 状态；
+4. 分组清单、key 清单读取失败或结构异常时不会当作空账号清空路由，保留上次已确认的分组与模型映射。
 
 ### 多账号
 
@@ -278,7 +278,7 @@ magpie plugin options magpie-plugin-gateways '{"userAgent":"claude"}'
 
 网关按 UA 的**第一段**（`/` 之前）判定客户端，并对 Codex 和 OpenCode 检查最低版本。实测规则：
 
-- Codex CLI 需 `>= 0.150`，OpenCode 需 `>= 2.0`；
+- Codex CLI 需 `>= 0.150`（GPT/Codex 模型当前要求 `>= 0.178.0`），OpenCode 需 `>= 2.0`（旧版插件会自动替换为默认 `opencode/2.5.0`）；
 - 大小写不敏感（`OPENCODE/1.0` 与 `opencode/1.0` 都放行）；
 - 必须是 `<token>/…` 的形式，单独的 `opencode` 被拒。
 
@@ -317,6 +317,7 @@ magpie plugin options magpie-plugin-gateways '{"userAgent":"codex_cli_rs/0.178.0
 | 预设 | 实际发送的 UA |
 | --- | --- |
 | `opencode`（默认） | `opencode/2.5.0` |
+| `codex` | `codex_cli_rs/0.178.0` |
 | `deepseek` | `deepseek-harness/0.4.4` |
 | `claude` | `claude-cli/2.1.327 (external, cli)` |
 | `cline` | `Cline/3.0.74` |
@@ -720,6 +721,9 @@ dedicated`），账号没有那笔余额时列出来也是 503，所以名字后
 `gpt-6` 沿用 `gpt-6-astra` 别名规格；`gpt-5.4-mini` 与 `gpt-5.2` 为 400000/128000；
 `gpt-5.3-codex-spark` 为 128000/32000。`codex-auto-review` 无上游目录条目，保留 128000/32768 兜底。
 
+实时清单里未收录的模型只使用上游明确返回的 `limit` / `context_length` / `context_window` /
+`max_input_tokens` / `max_output_tokens`，不再把 `max_tokens` 当作上下文窗口或凭空写死 128000/32768。
+
 **GPT-6.1 Sol 总上下文为 1050000 tokens，最大输出为 128000。**输出额度包含在总窗口中。
 星驰这把 Key 的模型专属 Codex 清单另报 `context_window: 500000`、`max_context_window: 872000`；
 普通 `/v1/models` 不返回该信息。客户端配置采用所选的模型 API 窗口，不代表星驰每个上游渠道均已实测支持完整 1050000。
@@ -819,11 +823,12 @@ Claude 的 `max` 始终保留，不受该开关影响。
 工具探测缓存、不改分组、不改请求体，普通 429 限流（如 `Upstream rate limit exceeded`）不走这条
 重试。因 ChatflowsAI 默认整段缓冲，失败仍是零输出，路由组可以安全换成员。
 
-**关于额度与走势图。** 钱包制没有真实额度上限，`余额 + 累计消费` 不是一个站点配额。
-插件不再造一个「已用 / 上限」的假额度窗口：钱包账号只显示「累计消费」和「今日消费」，
-顶层的 `balance` 给出卡片底部的「余额」，magpie 也就用这条余额曲线画走势。
-只有网关真的报了 `quota.limit`（面板里设置了配额上限）时才显示「额度」窗口，
-显示成「已用 / 上限」。这样 ChatflowsAI 不会再出现 430 / 1700 这种被误读成额度的数字。
+**关于额度与走势图。** 钱包制没有真实额度上限，但 magpie 只认带数值的 `amount` / `limit`
+额度窗口，没有数值会判为「剩余额度未知」并排在已知额度账号之后。插件因此对所有钱包制站点
+统一构造「额度」窗口：已用 = 累计消费，总量 = 余额 + 累计消费（与上游口径一致），
+显示为「已用 / 总量 · 剩余 %」，顶层的 `balance` 仍给出卡片底部的真实「余额」。
+网关真的报了 `quota.limit`（面板里设置了配额上限）时优先用真实上限。
+若累计消费不可得或合计为 0，则退回只显示「累计消费」/「余额」的纯文本行。
 
 用了「网页令牌」登录时，账号卡片上还会多一个「每日签到」的窗口，显示今天是否已签、
 累计签到次数。这是 `aside` 窗口，不参与路由决策。

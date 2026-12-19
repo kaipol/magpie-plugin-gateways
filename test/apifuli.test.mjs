@@ -83,7 +83,10 @@ test("Apifuli 已签到、未开放与用量窗口按站点返回", async () => 
 
     const usage = await plugin.auth.usage(async () => auth)
     expect(usage.balance).toBe("8.00 CNY")
-    expect(usage.windows.some(item => ["余额", "累计消费"].includes(item.name))).toBe(true)
+    const quota = usage.windows.find(item => item.name === "额度")
+    expect(quota).toBeDefined()
+    expect(quota.unit).toBe("CNY")
+    expect(quota.limit).toBe(8)
     expect(usage.windows.some(item => item.name === "今日消费")).toBe(true)
     const window = usage.windows.find(item => item.name === "每日签到")
     expect(window.display).toBe("今日已签到 · 连续 4 天")
