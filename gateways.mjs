@@ -113,12 +113,47 @@ function modelAllowed(id, allow, deny) {
   return true
 }
 
-function sitesOf(options, tell, id = "newapi") {
-  const list = Array.isArray(options?.sites) ? options.sites : []
+// siteKind normalizes the gateway kind a sites entry belongs to. Entries in
+// the shared `sites` option default to NewAPI (the original use); use the
+// kind field or the per-kind arrays (newapiSites / sub2apiSites / openaiSites)
+// to put a site under Sub2API or an OpenAI-compatible gateway.
+function siteKind(s) {
+  const raw = typeof s?.kind === "string"
+    ? s.kind
+    : typeof s?.type === "string"
+      ? s.type
+      : ""
+  const value = raw.trim().toLowerCase()
+  if (!value) return "newapi"
+  if (["newapi", "new-api", "oneapi", "one-api"].includes(value)) return "newapi"
+  if (["sub2api", "sub-2api"].includes(value)) return "sub2api"
+  if (["openai", "openai-compatible", "openai-compatible-gateway", "openai-gateway", "openai_compatible", "openai_gateway"].includes(value)) return "openai"
+  return null
+}
+
+function sitesOf(options, tell, kind = "newapi") {
+  const raw = []
+  const push = (list, forced) => {
+    if (!Array.isArray(list)) return
+    for (const s of list) raw.push({ s, forced })
+  }
+  push(options?.newapiSites, "newapi")
+  push(options?.sub2apiSites, "sub2api")
+  push(options?.openaiSites, "openai")
+  push(options?.openaiGatewaySites, "openai")
+  push(options?.sites, undefined)
+
+  const defaultId = kind === "newapi" ? "newapi" : kind === "sub2api" ? "sub2api" : "openai-gateway"
   const out = []
-  const seen = new Set([id])
-  for (const [i, s] of list.entries()) {
-    const why = (m) => tell && console.error(`magpie-plugin-gateways: options.sites[${i}] left out: ${m}`)
+  const seen = new Set([defaultId])
+  for (const [i, { s, forced }] of raw.entries()) {
+    const why = (m) => tell && console.error(`magpie-plugin-gateways: sites entry left out: ${m}`)
+    const entryKind = forced ?? siteKind(s)
+    if (entryKind === null) {
+      why(`unknown kind "${String(s?.kind ?? s?.type ?? "")}" (use newapi, sub2api or openai)`)
+      continue
+    }
+    if (entryKind !== kind) continue
     const rawUrl = s?.url ?? s?.baseURL ?? s?.baseUrl
     const hasURL = typeof rawUrl === "string" && rawUrl.trim() !== ""
     if (hasURL) {
@@ -129,10 +164,20 @@ function sitesOf(options, tell, id = "newapi") {
       }
     }
     const base = hasURL ? root(rawUrl) : undefined
-    const siteId = typeof s?.id === "string" && s.id.trim() ? s.id.trim() : base ? slug(base) : ""
+    const explicitId = typeof s?.id === "string" && s.id.trim() ? s.id.trim() : ""
+    let siteId = explicitId || (base ? slug(base) : "")
     if (!siteId) {
       why("no id, and no url to derive one from")
       continue
+    }
+    // Two accounts on the same site (same URL, different keys) each need
+    // their own provider id: derive a suffix when the id was not given.
+    if (!explicitId) {
+      const stem = siteId.slice(0, 36)
+      let n = 2
+      while (seen.has(siteId) && n < 100) {
+        siteId = `${stem}-${n++}`
+      }
     }
     if (!ID_RE.test(siteId)) {
       why(`id "${siteId}": lower-case letters, digits, - and _, at most 40`)
@@ -143,7 +188,7 @@ function sitesOf(options, tell, id = "newapi") {
       continue
     }
     if (out.length === SLOTS) {
-      why(`only ${SLOTS} sites can be providers`)
+      why(`only ${SLOTS} sites can be providers per gateway kind`)
       continue
     }
     seen.add(siteId)
@@ -956,30 +1001,30 @@ function offered(sites, i) {
   return sites[i] ?? sites[0] ?? null
 }
 
-function providerFor(client, sites, i, kind) {
+function providerFor(client, sites, i, kind, options = {}) {
   const site = offered(sites, i)
   if (site) {
-    return hooks(client, site.id, site, {}, kind)
+    return hooks(client, site.id, site, options, kind)
   }
   const fallbackId = kind === "newapi" ? "newapi" : kind === "sub2api" ? "sub2api" : "openai-gateway"
-  return hooks(client, fallbackId, undefined, {}, kind)
+  return hooks(client, fallbackId, undefined, options, kind)
 }
 
 // Each exported function is called as a plugin by magpie, so only the plugins
 // and their site slots are exported.
 export const NewapiPlugin = ({ client } = {}, options) =>
-  providerFor(client, sitesOf(options, false, "newapi"), 0, "newapi")
+  providerFor(client, sitesOf(options, false, "newapi"), 0, "newapi", options)
 export const Sub2apiPlugin = ({ client } = {}, options) =>
-  providerFor(client, sitesOf(options, false, "sub2api"), 0, "sub2api")
+  providerFor(client, sitesOf(options, false, "sub2api"), 0, "sub2api", options)
 export const OpenAIGatewayPlugin = ({ client } = {}, options) =>
-  providerFor(client, sitesOf(options, false, "openai-gateway"), 0, "openai")
+  providerFor(client, sitesOf(options, false, "openai"), 0, "openai", options)
 
 const slot = (kind, i) => async ({ client } = {}, options) => {
   const id = kind === "newapi" ? "newapi" : kind === "sub2api" ? "sub2api" : "openai-gateway"
-  const list = sitesOf(options, i === 0, id)
+  const list = sitesOf(options, i === 0, kind)
   const site = list[i] ?? list[0]
-  if (!site) return hooks(client, id, undefined, {}, kind)
-  return hooks(client, site.id, site, {}, kind)
+  if (!site) return hooks(client, id, undefined, options, kind)
+  return hooks(client, site.id, site, options, kind)
 }
 
 export const NewapiSite1 = slot("newapi", 0)

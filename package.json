@@ -72,7 +72,10 @@
       "codexAutoHandoff": false,
       "codexAutoOpen": true,
       "toolProbe": false,
-      "sites": []
+      "sites": [],
+      "newapiSites": [],
+      "sub2apiSites": [],
+      "openaiSites": []
     }
   }
 }

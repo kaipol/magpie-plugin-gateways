@@ -103,13 +103,47 @@ test("NewAPI 站点 slot 使用固定站点地址并跳过 baseURL 提问", asyn
 })
 
 test("Sub2API 站点 slot 与 OpenAI 兼容网关 slot", async () => {
-  const options = { sites: [{ id: "s2a", name: "S2A", url: BASE }] }
+  const options = {
+    sites: [
+      { id: "s2a", kind: "sub2api", name: "S2A", url: BASE },
+      { id: "oai", kind: "openai", name: "OAI", url: BASE },
+    ],
+  }
   const sub = await Sub2apiSite1(store(), options)
   expect(sub.auth.provider).toBe("s2a")
   expect(sub.auth.methods[0].prompts.map((p) => p.key)).toEqual(["apiKey"])
-  const openai = await OpenAIGatewaySite1(store(), { sites: [{ id: "oai", name: "OAI", url: BASE }] })
+  const openai = await OpenAIGatewaySite1(store(), options)
   expect(openai.auth.provider).toBe("oai")
   expect(openai.auth.methods[0].prompts.map((p) => p.key)).toEqual(["apiKey"])
+  // 分 kind 后 NewAPI slot 不会误取 Sub2API/OpenAI 的站点
+  const newapi = await NewapiSite1(store(), options)
+  expect(newapi.auth.provider).toBe("newapi")
+})
+
+test("sites 按 kind 与 per-kind 数组归类，同址多账号自动区分 id", () => {
+  const { sitesOf } = gatewayInternal
+  const options = {
+    sites: [
+      { id: "relay-a", url: "https://a.example", kind: "newapi" },
+      { id: "relay-s", url: "https://s.example", kind: "sub2api" },
+      { id: "relay-o", url: "https://o.example", kind: "openai" },
+    ],
+    sub2apiSites: [{ url: "https://s2.example" }],
+    openaiSites: [{ url: "https://o2.example" }],
+  }
+  expect(sitesOf(options, false, "newapi").map((s) => s.id)).toEqual(["relay-a"])
+  expect(sitesOf(options, false, "sub2api").map((s) => s.id)).toEqual(["s2-example", "relay-s"])
+  expect(sitesOf(options, false, "openai").map((s) => s.id)).toEqual(["o2-example", "relay-o"])
+
+  // 同址两条账号条目：没有显式 id 时自动加后缀，不会互相覆盖
+  const dup = sitesOf({
+    sites: [
+      { url: "https://same.example" },
+      { url: "https://same.example" },
+      { id: "same-2", url: "https://same.example" },
+    ],
+  }, false, "newapi")
+  expect(dup.map((s) => s.id)).toEqual(["same-example", "same-example-2", "same-2"])
 })
 
 test("NewAPI 模型清单读取 /v1/models 并采用上游限制与推理档位", async () => {
