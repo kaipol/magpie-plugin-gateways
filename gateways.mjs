@@ -145,7 +145,8 @@ function sitesOf(options, tell, kind = "newapi") {
 
   const defaultId = kind === "newapi" ? "newapi" : kind === "sub2api" ? "sub2api" : "openai-gateway"
   const out = []
-  const seen = new Set([defaultId])
+  const seenIds = new Set([defaultId])
+  const seenBase = new Map()
   for (const [i, { s, forced }] of raw.entries()) {
     const why = (m) => tell && console.error(`magpie-plugin-gateways: sites entry left out: ${m}`)
     const entryKind = forced ?? siteKind(s)
@@ -164,18 +165,23 @@ function sitesOf(options, tell, kind = "newapi") {
       }
     }
     const base = hasURL ? root(rawUrl) : undefined
+    // Different addresses are separate providers; accounts on the same address
+    // pool under one provider (sign in again for another account). So a second
+    // entry with the same address is not a new provider row.
+    if (base && seenBase.has(base)) {
+      why(`address ${base} already has provider "${seenBase.get(base)}"; add another account by signing in again there`)
+      continue
+    }
     const explicitId = typeof s?.id === "string" && s.id.trim() ? s.id.trim() : ""
     let siteId = explicitId || (base ? slug(base) : "")
     if (!siteId) {
       why("no id, and no url to derive one from")
       continue
     }
-    // Two accounts on the same site (same URL, different keys) each need
-    // their own provider id: derive a suffix when the id was not given.
     if (!explicitId) {
       const stem = siteId.slice(0, 36)
       let n = 2
-      while (seen.has(siteId) && n < 100) {
+      while (seenIds.has(siteId) && n < 100) {
         siteId = `${stem}-${n++}`
       }
     }
@@ -183,7 +189,7 @@ function sitesOf(options, tell, kind = "newapi") {
       why(`id "${siteId}": lower-case letters, digits, - and _, at most 40`)
       continue
     }
-    if (seen.has(siteId)) {
+    if (seenIds.has(siteId)) {
       why(`id "${siteId}" is taken`)
       continue
     }
@@ -191,7 +197,8 @@ function sitesOf(options, tell, kind = "newapi") {
       why(`only ${SLOTS} sites can be providers per gateway kind`)
       continue
     }
-    seen.add(siteId)
+    seenIds.add(siteId)
+    if (base) seenBase.set(base, siteId)
     const name = typeof s?.name === "string" && s.name.trim() ? s.name.trim() : siteId
     const models = stringList(s?.models)
     const exclude = stringList(s?.exclude ?? s?.excludeModels)

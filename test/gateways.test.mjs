@@ -5,6 +5,7 @@ import {
   OpenAIGatewayPlugin,
   NewapiSite1,
   NewapiSite2,
+  NewapiSite3,
   Sub2apiSite1,
   OpenAIGatewaySite1,
   _internal,
@@ -120,7 +121,7 @@ test("Sub2API 站点 slot 与 OpenAI 兼容网关 slot", async () => {
   expect(newapi.auth.provider).toBe("newapi")
 })
 
-test("sites 按 kind 与 per-kind 数组归类，同址多账号自动区分 id", () => {
+test("sites 按 kind 与 per-kind 数组归类：不同地址分开，同址合并为一个 provider", () => {
   const { sitesOf } = gatewayInternal
   const options = {
     sites: [
@@ -135,15 +136,16 @@ test("sites 按 kind 与 per-kind 数组归类，同址多账号自动区分 id"
   expect(sitesOf(options, false, "sub2api").map((s) => s.id)).toEqual(["s2-example", "relay-s"])
   expect(sitesOf(options, false, "openai").map((s) => s.id)).toEqual(["o2-example", "relay-o"])
 
-  // 同址两条账号条目：没有显式 id 时自动加后缀，不会互相覆盖
+  // 同一地址的多个条目只算一个 provider（多账号在同一 provider 下登录）
   const dup = sitesOf({
     sites: [
       { url: "https://same.example" },
       { url: "https://same.example" },
       { id: "same-2", url: "https://same.example" },
+      { url: "https://other.example" },
     ],
   }, false, "newapi")
-  expect(dup.map((s) => s.id)).toEqual(["same-example", "same-example-2", "same-2"])
+  expect(dup.map((s) => s.id)).toEqual(["same-example", "other-example"])
 })
 
 test("NewAPI 模型清单读取 /v1/models 并采用上游限制与推理档位", async () => {
@@ -492,26 +494,32 @@ test("同一个 NewAPI provider 下多个账号各自读取自己的模型清单
   })
 })
 
-test("同一 NewAPI 站点的两个账号用两个 site slot 各占一个 provider 行", async () => {
+test("不同地址各占一个 provider 行，同址账号并入同一 provider 不新增行", async () => {
   const options = {
     sites: [
-      { id: "relay-a", kind: "newapi", name: "Relay A 账号1", url: BASE },
-      { id: "relay-a-2", kind: "newapi", name: "Relay A 账号2", url: BASE },
+      { id: "relay-a", kind: "newapi", name: "Relay A", url: BASE },
+      { id: "relay-a-dup", kind: "newapi", name: "Relay A 第二账号", url: BASE },
+      { id: "relay-b", kind: "newapi", name: "Relay B", url: "https://relay-b.example.test" },
     ],
   }
   const first = await NewapiSite1(store(), options)
   const second = await NewapiSite2(store(), options)
   expect(first.auth.provider).toBe("relay-a")
-  expect(second.auth.provider).toBe("relay-a-2")
-  expect(first.auth.methods[0].label).toBe("Relay A 账号1 API key")
-  expect(second.auth.methods[0].label).toBe("Relay A 账号2 API key")
+  expect(second.auth.provider).toBe("relay-b")
+  expect(first.auth.methods[0].label).toBe("Relay A API key")
+  expect(second.auth.methods[0].label).toBe("Relay B API key")
+  // 同址第二条被忽略，第三个 slot 回落到第一个 provider，不会出现重复行
+  const third = await NewapiSite3(store(), options)
+  expect(third.auth.provider).toBe("relay-a")
 
-  // 两个 provider 行各自保存自己的账号（不同 key），互不覆盖
-  const saved = {}
-  const makeStore = (id) => ({
-    client: { auth: { set: async ({ path, body }) => { saved[path.id] = body } } },
-    getAuth: async () => saved[id],
-  })
+  // 同一 provider 下可登录两个不同 key 的账号，各自读取自己的模型
+  const plugin = await NewapiPlugin(store(), {})
+  const login = async (baseURL, apiKey) => {
+    const pending = await plugin.auth.methods[0].authorize({ baseURL, apiKey })
+    const result = await pending.callback()
+    expect(result.type).toBe("success")
+    return { ...result, type: "api" }
+  }
   await withFetch(async (url, init = {}) => {
     const auth = new Headers(init.headers).get("authorization")
     if (String(url).endsWith("/v1/models")) {
@@ -520,14 +528,10 @@ test("同一 NewAPI 站点的两个账号用两个 site slot 各占一个 provid
     }
     throw new Error(`Unexpected request: ${url}`)
   }, async () => {
-    for (const [plugin, key] of [[first, "sk-first-key"], [second, "sk-second-key"]]) {
-      const auth = await plugin.auth.methods[0].authorize({ apiKey: key })
-      const result = await auth.callback()
-      expect(result.type).toBe("success")
-      saved[plugin.auth.provider] = { ...result, type: "api" }
-    }
-    const m1 = await first.provider.models({ models: {} }, { auth: saved["relay-a"] })
-    const m2 = await second.provider.models({ models: {} }, { auth: saved["relay-a-2"] })
+    const authA = await login(BASE, "sk-first-key")
+    const authB = await login(BASE, "sk-second-key")
+    const m1 = await plugin.provider.models({ models: {} }, { auth: authA })
+    const m2 = await plugin.provider.models({ models: {} }, { auth: authB })
     expect(Object.keys(m1)).toEqual(["gpt-6.1-sol"])
     expect(Object.keys(m2)).toEqual(["claude-opus-5"])
   })
