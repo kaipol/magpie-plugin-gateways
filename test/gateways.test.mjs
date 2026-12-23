@@ -492,6 +492,47 @@ test("同一个 NewAPI provider 下多个账号各自读取自己的模型清单
   })
 })
 
+test("同一 NewAPI 站点的两个账号用两个 site slot 各占一个 provider 行", async () => {
+  const options = {
+    sites: [
+      { id: "relay-a", kind: "newapi", name: "Relay A 账号1", url: BASE },
+      { id: "relay-a-2", kind: "newapi", name: "Relay A 账号2", url: BASE },
+    ],
+  }
+  const first = await NewapiSite1(store(), options)
+  const second = await NewapiSite2(store(), options)
+  expect(first.auth.provider).toBe("relay-a")
+  expect(second.auth.provider).toBe("relay-a-2")
+  expect(first.auth.methods[0].label).toBe("Relay A 账号1 API key")
+  expect(second.auth.methods[0].label).toBe("Relay A 账号2 API key")
+
+  // 两个 provider 行各自保存自己的账号（不同 key），互不覆盖
+  const saved = {}
+  const makeStore = (id) => ({
+    client: { auth: { set: async ({ path, body }) => { saved[path.id] = body } } },
+    getAuth: async () => saved[id],
+  })
+  await withFetch(async (url, init = {}) => {
+    const auth = new Headers(init.headers).get("authorization")
+    if (String(url).endsWith("/v1/models")) {
+      if (auth === "Bearer sk-first-key") return json({ data: [{ id: "gpt-6.1-sol" }] })
+      if (auth === "Bearer sk-second-key") return json({ data: [{ id: "claude-opus-5" }] })
+    }
+    throw new Error(`Unexpected request: ${url}`)
+  }, async () => {
+    for (const [plugin, key] of [[first, "sk-first-key"], [second, "sk-second-key"]]) {
+      const auth = await plugin.auth.methods[0].authorize({ apiKey: key })
+      const result = await auth.callback()
+      expect(result.type).toBe("success")
+      saved[plugin.auth.provider] = { ...result, type: "api" }
+    }
+    const m1 = await first.provider.models({ models: {} }, { auth: saved["relay-a"] })
+    const m2 = await second.provider.models({ models: {} }, { auth: saved["relay-a-2"] })
+    expect(Object.keys(m1)).toEqual(["gpt-6.1-sol"])
+    expect(Object.keys(m2)).toEqual(["claude-opus-5"])
+  })
+})
+
 test("网关每个导出函数都返回带 auth 钩子的 provider", async () => {
   for (const factory of [NewapiPlugin, Sub2apiPlugin, OpenAIGatewayPlugin]) {
     const plugin = await factory(store(), {})
