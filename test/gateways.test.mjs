@@ -73,7 +73,7 @@ test("NewAPI 登录校验 API key 与访问令牌并保存账号元数据", asyn
       return json({ data: [{ id: "gpt-6.1-sol" }, { id: "claude-opus-5" }] })
     }
     if (target.pathname === "/api/user/self") {
-      return json({ success: true, data: { username: "ada", quota: 6200000, used_quota: 1000000 } })
+      return json({ success: true, data: { username: "ada", email: "ada@example.test", quota: 6200000, used_quota: 1000000 } })
     }
     throw new Error(`Unexpected request: ${url}`)
   }, async () => {
@@ -85,7 +85,7 @@ test("NewAPI 登录校验 API key 与访问令牌并保存账号元数据", asyn
     const result = await auth.callback()
     expect(result.type).toBe("success")
     expect(result.key).toBe(KEY)
-    expect(result.accountId).toBe("ada")
+    expect(result.accountId).toBe("ada@example.test")
     expect(result.metadata).toMatchObject({ baseURL: BASE, balanceToken: "dash-token", userId: "42" })
     expect(seen).toEqual(["GET /v1/models", "GET /api/user/self"])
   })

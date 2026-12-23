@@ -940,7 +940,11 @@ function hooks(client, id, site, options, kind) {
             balanceToken: accessToken || undefined,
             userId,
           }
-          const name = user?.username || hostOf(base) + " …" + apiKey.slice(-4)
+          // Prefer the dashboard email/username so each account row shows the
+          // signed-in identity (like the fixed site providers); fall back to
+          // host + key tail when no dashboard token was given.
+          const name = user?.email || user?.username || user?.display_name ||
+            hostOf(base) + " …" + apiKey.slice(-4)
           return { type: "success", key: apiKey, metadata, accountId: name }
         },
       }
