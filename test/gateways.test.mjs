@@ -411,6 +411,53 @@ test("网关 config 提供占位模型并在刷新后移除占位", async () => 
   })
 })
 
+test("同一个 NewAPI provider 下多个账号各自读取自己的模型清单和地址", async () => {
+  const calls = []
+  await withFetch(async (url, init = {}) => {
+    const target = new URL(String(url))
+    calls.push({ host: target.host, path: target.pathname, auth: new Headers(init.headers).get("authorization") })
+    if (target.host === "a.example") return json({ data: [{ id: "gpt-6.1-sol" }] })
+    if (target.host === "b.example") return json({ data: [{ id: "claude-opus-5" }, { id: "deepseek-chat" }] })
+    throw new Error(`Unexpected request: ${url}`)
+  }, async () => {
+    const plugin = await NewapiPlugin(store(), {})
+    const method = plugin.auth.methods[0]
+    const login = async (baseURL, apiKey) => {
+      const pending = await method.authorize({ baseURL, apiKey })
+      const result = await pending.callback()
+      expect(result.type).toBe("success")
+      return { ...result, type: "api" }
+    }
+    const authA = await login("https://a.example", "sk-aaa1111")
+    const authB = await login("https://b.example", "sk-bbb2222")
+    expect(authA.metadata.baseURL).toBe("https://a.example")
+    expect(authB.metadata.baseURL).toBe("https://b.example")
+    expect(authA.accountId).not.toBe(authB.accountId)
+
+    const modelsA = await plugin.provider.models({ models: {} }, { auth: authA })
+    const modelsB = await plugin.provider.models({ models: {} }, { auth: authB })
+    expect(Object.keys(modelsA)).toEqual(["gpt-6.1-sol"])
+    expect(Object.keys(modelsB).sort()).toEqual(["claude-opus-5", "deepseek-chat"])
+    expect(modelsA["gpt-6.1-sol"].api.url).toBe("https://a.example/v1")
+    expect(modelsB["deepseek-chat"].api.url).toBe("https://b.example/v1")
+
+    const loaderA = await plugin.auth.loader(async () => authA)
+    const loaderB = await plugin.auth.loader(async () => authB)
+    expect(loaderA.baseURL).toBe("https://a.example/v1")
+    expect(loaderB.baseURL).toBe("https://b.example/v1")
+    const modelCalls = calls.filter((c) => c.path === "/v1/models").map((c) => `${c.host} ${c.auth}`)
+    expect(modelCalls).toHaveLength(4)
+    expect(modelCalls.slice(0, 2)).toEqual([
+      "a.example Bearer sk-aaa1111",
+      "b.example Bearer sk-bbb2222",
+    ])
+    expect(modelCalls.slice(2)).toEqual([
+      "a.example Bearer sk-aaa1111",
+      "b.example Bearer sk-bbb2222",
+    ])
+  })
+})
+
 test("网关每个导出函数都返回带 auth 钩子的 provider", async () => {
   for (const factory of [NewapiPlugin, Sub2apiPlugin, OpenAIGatewayPlugin]) {
     const plugin = await factory(store(), {})
