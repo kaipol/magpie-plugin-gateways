@@ -1,11 +1,12 @@
 {
   "name": "magpie-plugin-gateways",
-  "version": "0.13.1",
-  "description": "magpie provider plugin: 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO、JarvisAI 编程网关，支持登录、额度与每日签到",
+  "version": "0.14.0",
+  "description": "magpie provider plugin: 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO、JarvisAI 编程网关，以及 NewAPI / Sub2API / OpenAI 兼容网关聚合，支持登录、额度与每日签到",
   "type": "module",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
+    "gateways.mjs",
     "browser.mjs",
     "sites.mjs",
     "history.mjs",
@@ -34,6 +35,10 @@
     "agi",
     "keyruo",
     "jarvisai",
+    "newapi",
+    "sub2api",
+    "openai-compatible",
+    "gateway",
     "provider",
     "checkin",
     "magpie-plugin"
@@ -51,8 +56,8 @@
     "icon": "https://raw.githubusercontent.com/kaipol/magpie-plugin-gateways/main/icon.svg",
     "name": "Xingchi / ChatflowsAI / OmniAI / Apifuli / Apikey Casa / 轻享AI / OpenMinds / AGI / KEY RUO / JarvisAI",
     "summary": {
-      "en": "Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, 轻享AI, OpenMinds, AGI, KEY RUO and JarvisAI coding gateways: browser sign-in, multiple accounts, quota windows, daily check-in and failover-friendly ChatflowsAI streaming.",
-      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 与 JarvisAI 编程网关：浏览器登录、多账号、额度窗口、每日签到，以及 ChatflowsAI 可切换的整段流。"
+      "en": "Xingchi, ChatflowsAI, OmniAI, Apifuli, Apikey Casa, 轻享AI, OpenMinds, AGI, KEY RUO and JarvisAI coding gateways plus NewAPI / Sub2API / OpenAI-compatible gateway aggregation: browser sign-in, multiple accounts, quota windows, daily check-in and failover-friendly ChatflowsAI streaming.",
+      "zh": "星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO 与 JarvisAI 编程网关，以及 NewAPI / Sub2API / OpenAI 兼容网关聚合：浏览器登录、多账号、额度窗口、每日签到，以及 ChatflowsAI 可切换的整段流。"
     },
     "maxConcurrency": 4,
     "options": {
@@ -66,7 +71,8 @@
       "bufferChatflowsStream": true,
       "codexAutoHandoff": false,
       "codexAutoOpen": true,
-      "toolProbe": false
+      "toolProbe": false,
+      "sites": []
     }
   }
 }

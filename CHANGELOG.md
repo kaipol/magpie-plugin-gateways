@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.14.0 (2026-12-23)
+
+### Added
+
+- 新增 NewAPI / One API 聚合供应商（`NewapiPlugin` 与 `NewapiSite1`…`NewapiSite8`）：Base URL + API key 账号池、`/v1/models` 模型目录与推理档位、可选 System access token 读取钱包余额/订阅/每日签到（`/api/user/self`、`/api/subscription/*`、`/api/user/checkin`）。
+- 新增 Sub2API 聚合供应商（`Sub2apiPlugin` 与 `Sub2apiSite1`…`Sub2apiSite8`）：`/v1/models` 模型目录、`/v1/usage` 套餐/配额限制/钱包余额、GPT/Codex 官方客户端身份与会话头兼容。
+- 新增 OpenAI 兼容网关供应商（`OpenAIGatewayPlugin` 与 `OpenAIGatewaySite1`…`OpenAIGatewaySite8`）：`/v1/models` 模型发现，按模型名自动选择 Chat Completions / Responses / Anthropic npm，GPT/Codex 请求补 `codex_cli_rs` 身份。
+- 三类网关都支持 `sites` 选项：配置站点 id/名称/地址/模型过滤后，每个站点成为独立 provider（最多 8 个 slot），未配置时聚合到默认 `newapi` / `sub2api` / `openai-gateway` 供应商；账号可跨 key、跨站点组成同一模型池由 Magpie 路由。
+- 新增 `test/gateways.test.mjs`（17 项）覆盖模型目录、登录校验、额度映射、NewAPI 签到、slot 站点、loader 凭据隔离与 Codex 身份头。
+
 ## 0.13.1 (2026-12-19)
 
 ### Fixed

@@ -272,6 +272,70 @@ magpie plugin options magpie-plugin-gateways '{"userAgent":"claude"}'
 也可以直接给完整的 UA 字符串。不选时保留上游 agent 自带的 UA（若在白名单里）。
 详见下面的「User-Agent 白名单」。
 
+## 网关聚合（NewAPI / Sub2API / OpenAI 兼容）
+
+除了上面十个固定站点，插件还内置三类可自定义地址的网关聚合供应商。每个账号是一组
+**Base URL + API Key**，多个账号自动汇成同一个模型池，由 Magpie 做负载与故障切换；
+同一个模型可以来自同一站点的多把 key，也可以来自不同站点。
+
+| 供应商 | 工厂 / slot 导出 | 适配能力 |
+| --- | --- | --- |
+| **NewAPI / One API** | `NewapiPlugin`、`NewapiSite1`…`NewapiSite8` | `/v1/models` 模型目录、API key 转发；可选 **System access token** 读取钱包余额、订阅余量和每日签到（`/api/user/self`、`/api/subscription/*`、`/api/user/checkin`） |
+| **Sub2API** | `Sub2apiPlugin`、`Sub2apiSite1`…`Sub2apiSite8` | `/v1/models` 模型目录、API key 转发、`/v1/usage` 套餐/配额限制/钱包余额；GPT/Codex 请求自动补官方客户端身份与会话头 |
+| **OpenAI 兼容网关** | `OpenAIGatewayPlugin`、`OpenAIGatewaySite1`…`OpenAIGatewaySite8` | `/v1/models` 模型目录、Chat Completions / Responses 按模型名路由（`claude-*` → Anthropic、`gpt-*`/`codex-*` → Responses、其余 → OpenAI-compatible）；GPT/Codex 请求补 `codex_cli_rs` 身份 |
+
+### 登录方式
+
+| 供应商 | 提问 | 说明 |
+| --- | --- | --- |
+| NewAPI | `baseURL`、`apiKey`、`accessToken`（可选）、`userId`（可选） | `baseURL` 在未配置站点时询问，带不带 `/v1` 都行；`accessToken` 填 NewAPI 控制台的 System access token（`nap_…` 或旧版令牌），只用于余额、订阅和签到，留空仍可正常使用模型；旧版令牌通常还需 `userId`（面板里用户 ID 或令牌归属用户） |
+| Sub2API | `baseURL`、`apiKey` | 地址同样可带 `/v1` |
+| OpenAI 兼容 | `baseURL`、`apiKey` | 任何提供 `/v1/models` 的 OpenAI 兼容网关 |
+
+同一个供应商可以登录多个账号（不同站点的 key，或同一站点的多把 key），账号名取面板用户名
+或 `host …key 末四位 [hash]`。每个账号只使用自己的 Base URL 与 key，loader 拒绝把凭据发往
+该账号站点以外的地址。
+
+### 多站点独立供应商（`sites` 选项）
+
+默认所有账号聚合在 `newapi` / `sub2api` / `openai-gateway` 一个供应商下。若想让每个站点
+成为独立供应商（各自拥有模型目录、额度、路由组前缀 `<id>/<model>`），在插件选项里配置
+`sites` 数组（最多 8 个，对应上面的 slot 导出）：
+
+```json
+{
+  "sites": [
+    { "id": "relay-a", "name": "Relay A", "url": "https://api.a.example", "models": ["gpt-*"] },
+    { "id": "relay-b", "name": "Relay B", "url": "https://api.b.example", "exclude": ["*-embedding"] }
+  ]
+}
+```
+
+- `id`：provider id（小写字母/数字/`-`/`_`，≤40）；不写时用地址的 host 派生
+- `name`：显示名称；不写用 `id`
+- `url`：站点根地址（可带 `/v1`，会自动去掉）；不写时每次登录询问
+- `models` / `exclude`：可选模型过滤，支持精确 id、尾部 `*` 前缀和 `/正则/`
+- 配置了固定 `url` 的站点，登录时不再询问地址，直接填 API key（NewAPI 另有可选的访问令牌/用户 ID）
+
+`NewapiSite1`…`NewapiSite8` 等 slot 与 `NewapiPlugin` 使用同一份 `sites` 配置，按顺序取
+第 1…8 个站点；未配置对应站点时回退到第一个站点或通用供应商，不会出现空供应商。
+
+### 用量与额度
+
+- **NewAPI**：配置了 `accessToken` 时显示钱包余额（`额度` 窗口 = 已用 / 余额 + 已用）、
+  活跃订阅的「已用 / 总量」（`amount_total`、`amount_used`，按 `quota_per_unit` 换算）、
+  `plan` 与到期时间；没有访问令牌时只做模型，不请求面板。
+- **Sub2API**：`quota_limited` 显示密钥配额与限速窗口；订阅分组显示日/周/月窗口；
+  钱包分组显示余额与 `额度` 窗口（已用 = 累计消费，总量 = 余额 + 累计消费）。
+- **OpenAI 兼容**：没有通用的余额接口，只校验 key 能列模型。
+
+### 每日签到（NewAPI）
+
+NewAPI 账号若保存了 `accessToken`，`auth.checkin` 会读取
+`GET /api/user/checkin?month=YYYY-MM` 判断今日状态，未签到时 `POST /api/user/checkin`；
+额度卡片会多一个「每日签到」窗口。不执行站点返回的脚本、不绕过人机验证，遇到验证码按失败
+上报。
+
 ## 网关限制与本插件的处理
 
 ### 1. User-Agent 白名单
