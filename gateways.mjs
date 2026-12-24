@@ -2,14 +2,13 @@
 //   - NewAPI / One API relay sites (base URL + relay API key, optional system
 //     access token for wallet balance, subscriptions and daily check-in)
 //   - Sub2API sites (base URL + API key, /v1/usage plan/balance/limits)
-//   - Plain OpenAI-compatible gateways (base URL + API key, /v1/models catalog,
-//     Chat Completions / Responses routing by model name)
 //
 // Like the newapi/sub2api community plugins, several accounts pool under one
 // provider (or under per-site providers configured via options.sites), so
 // Magpie routes across keys/sites for the same model family.
 
 import { createHash } from "node:crypto"
+import { NEWAPI_ICON } from "./newapi-icon.mjs"
 
 const TIMEOUT_MS = 15000
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/
@@ -115,8 +114,8 @@ function modelAllowed(id, allow, deny) {
 
 // siteKind normalizes the gateway kind a sites entry belongs to. Entries in
 // the shared `sites` option default to NewAPI (the original use); use the
-// kind field or the per-kind arrays (newapiSites / sub2apiSites / openaiSites)
-// to put a site under Sub2API or an OpenAI-compatible gateway.
+// kind field or the per-kind arrays (newapiSites / sub2apiSites) to put a site
+// under Sub2API.
 function siteKind(s) {
   const raw = typeof s?.kind === "string"
     ? s.kind
@@ -127,7 +126,6 @@ function siteKind(s) {
   if (!value) return "newapi"
   if (["newapi", "new-api", "oneapi", "one-api"].includes(value)) return "newapi"
   if (["sub2api", "sub-2api"].includes(value)) return "sub2api"
-  if (["openai", "openai-compatible", "openai-compatible-gateway", "openai-gateway", "openai_compatible", "openai_gateway"].includes(value)) return "openai"
   return null
 }
 
@@ -139,11 +137,9 @@ function sitesOf(options, tell, kind = "newapi") {
   }
   push(options?.newapiSites, "newapi")
   push(options?.sub2apiSites, "sub2api")
-  push(options?.openaiSites, "openai")
-  push(options?.openaiGatewaySites, "openai")
   push(options?.sites, undefined)
 
-  const defaultId = kind === "newapi" ? "newapi" : kind === "sub2api" ? "sub2api" : "openai-gateway"
+  const defaultId = kind === "newapi" ? "newapi" : "sub2api"
   const out = []
   const seenIds = new Set([defaultId])
   const seenBase = new Map()
@@ -151,7 +147,7 @@ function sitesOf(options, tell, kind = "newapi") {
     const why = (m) => tell && console.error(`magpie-plugin-gateways: sites entry left out: ${m}`)
     const entryKind = forced ?? siteKind(s)
     if (entryKind === null) {
-      why(`unknown kind "${String(s?.kind ?? s?.type ?? "")}" (use newapi, sub2api or openai)`)
+      why(`unknown kind "${String(s?.kind ?? s?.type ?? "")}" (use newapi or sub2api)`)
       continue
     }
     if (entryKind !== kind) continue
@@ -759,6 +755,7 @@ function hooks(client, id, site, options, kind) {
 
   const authHook = {
     provider: id,
+    ...(kind === "newapi" ? { icon: NEWAPI_ICON } : {}),
     async loader(getAuth) {
       const auth = await getAuth()
       if (auth?.type !== "api" || !auth.key) return {}
@@ -854,13 +851,7 @@ function hooks(client, id, site, options, kind) {
           }
           return usage
         }
-        if (kind === "sub2api") {
-          return { user, ...(await sub2apiUsageOf(auth, base)) }
-        }
-        // Plain OpenAI-compatible gateways: use /v1/models to report the key
-        // works; there is no portable balance endpoint.
-        await fetchModels(base, auth.key)
-        return { user, windows: [] }
+        return { user, ...(await sub2apiUsageOf(auth, base)) }
       } catch (e) {
         return { user, error: String(e?.message ?? e), windows: [], ...(e?.signIn ? { signIn: e.signIn } : {}) }
       }
@@ -885,7 +876,7 @@ function hooks(client, id, site, options, kind) {
         {
           type: "text",
           key: "baseURL",
-          message: kind === "sub2api" ? "Sub2API Base URL" : kind === "newapi" ? "New API address" : "OpenAI-compatible Base URL",
+          message: kind === "sub2api" ? "Sub2API Base URL" : "New API address",
           placeholder: "https://api.example.com",
           validate: checkURL,
         },
@@ -910,7 +901,7 @@ function hooks(client, id, site, options, kind) {
 
   authHook.methods.push({
     type: "oauth",
-    label: site ? `${site.name} API key` : kind === "newapi" ? "New API API key" : kind === "sub2api" ? "sub2api API key" : "OpenAI-compatible API key",
+    label: site ? `${site.name} API key` : kind === "newapi" ? "New API API key" : "sub2api API key",
     prompts: [...prompts, apiKeyPrompt, ...(kind === "newapi" ? newapiExtraPrompts : [])],
     async authorize(inputs) {
       return {
@@ -965,7 +956,7 @@ function hooks(client, id, site, options, kind) {
       const kept = Object.fromEntries(Object.entries(was.models ?? {}).filter(([k]) => k !== PLACEHOLDER))
       config.provider[id] = {
         ...was,
-        name: site?.name ?? (kind === "newapi" ? "New API" : kind === "sub2api" ? "Sub2API" : "OpenAI Gateway"),
+        name: site?.name ?? (kind === "newapi" ? "New API" : "Sub2API"),
         npm: was.npm || CHAT,
         models: Object.keys(kept).length ? kept : { [PLACEHOLDER]: placeholderModel(baseOf({})) },
       }
@@ -1017,7 +1008,7 @@ function providerFor(client, sites, i, kind, options = {}) {
   if (site) {
     return hooks(client, site.id, site, options, kind)
   }
-  const fallbackId = kind === "newapi" ? "newapi" : kind === "sub2api" ? "sub2api" : "openai-gateway"
+  const fallbackId = kind === "newapi" ? "newapi" : "sub2api"
   return hooks(client, fallbackId, undefined, options, kind)
 }
 
@@ -1027,11 +1018,9 @@ export const NewapiPlugin = ({ client } = {}, options) =>
   providerFor(client, sitesOf(options, false, "newapi"), 0, "newapi", options)
 export const Sub2apiPlugin = ({ client } = {}, options) =>
   providerFor(client, sitesOf(options, false, "sub2api"), 0, "sub2api", options)
-export const OpenAIGatewayPlugin = ({ client } = {}, options) =>
-  providerFor(client, sitesOf(options, false, "openai"), 0, "openai", options)
 
 const slot = (kind, i) => async ({ client } = {}, options) => {
-  const id = kind === "newapi" ? "newapi" : kind === "sub2api" ? "sub2api" : "openai-gateway"
+  const id = kind === "newapi" ? "newapi" : "sub2api"
   const list = sitesOf(options, i === 0, kind)
   const site = list[i] ?? list[0]
   if (!site) return hooks(client, id, undefined, options, kind)
@@ -1056,15 +1045,6 @@ export const Sub2apiSite6 = slot("sub2api", 5)
 export const Sub2apiSite7 = slot("sub2api", 6)
 export const Sub2apiSite8 = slot("sub2api", 7)
 
-export const OpenAIGatewaySite1 = slot("openai", 0)
-export const OpenAIGatewaySite2 = slot("openai", 1)
-export const OpenAIGatewaySite3 = slot("openai", 2)
-export const OpenAIGatewaySite4 = slot("openai", 3)
-export const OpenAIGatewaySite5 = slot("openai", 4)
-export const OpenAIGatewaySite6 = slot("openai", 5)
-export const OpenAIGatewaySite7 = slot("openai", 6)
-export const OpenAIGatewaySite8 = slot("openai", 7)
-
 export const _internal = {
   root,
   checkURL,
@@ -1080,5 +1060,6 @@ export const _internal = {
   sub2apiFromUsage,
   newapiCheckinData,
   label,
+  NEWAPI_ICON,
   PLACEHOLDER,
 }

@@ -2,12 +2,10 @@ import { expect, test } from "bun:test"
 import {
   NewapiPlugin,
   Sub2apiPlugin,
-  OpenAIGatewayPlugin,
   NewapiSite1,
   NewapiSite2,
   NewapiSite3,
   Sub2apiSite1,
-  OpenAIGatewaySite1,
   _internal,
 } from "../index.mjs"
 import { _internal as gatewayInternal } from "../gateways.mjs"
@@ -103,22 +101,21 @@ test("NewAPI 站点 slot 使用固定站点地址并跳过 baseURL 提问", asyn
   expect(unconfigured.auth.provider).toBe("newapi")
 })
 
-test("Sub2API 站点 slot 与 OpenAI 兼容网关 slot", async () => {
+test("Sub2API 站点 slot 按 kind 归类，NewAPI slot 不误取 Sub2API 站点", async () => {
   const options = {
     sites: [
       { id: "s2a", kind: "sub2api", name: "S2A", url: BASE },
-      { id: "oai", kind: "openai", name: "OAI", url: BASE },
     ],
   }
   const sub = await Sub2apiSite1(store(), options)
   expect(sub.auth.provider).toBe("s2a")
   expect(sub.auth.methods[0].prompts.map((p) => p.key)).toEqual(["apiKey"])
-  const openai = await OpenAIGatewaySite1(store(), options)
-  expect(openai.auth.provider).toBe("oai")
-  expect(openai.auth.methods[0].prompts.map((p) => p.key)).toEqual(["apiKey"])
-  // 分 kind 后 NewAPI slot 不会误取 Sub2API/OpenAI 的站点
   const newapi = await NewapiSite1(store(), options)
   expect(newapi.auth.provider).toBe("newapi")
+  // 未知 kind（包括已移除的 openai）不会生成 provider
+  expect(gatewayInternal.sitesOf({
+    sites: [{ id: "oai", kind: "openai", url: "https://o.example" }],
+  }, false, "newapi")).toEqual([])
 })
 
 test("sites 按 kind 与 per-kind 数组归类：不同地址分开，同址合并为一个 provider", () => {
@@ -127,14 +124,11 @@ test("sites 按 kind 与 per-kind 数组归类：不同地址分开，同址合�
     sites: [
       { id: "relay-a", url: "https://a.example", kind: "newapi" },
       { id: "relay-s", url: "https://s.example", kind: "sub2api" },
-      { id: "relay-o", url: "https://o.example", kind: "openai" },
     ],
     sub2apiSites: [{ url: "https://s2.example" }],
-    openaiSites: [{ url: "https://o2.example" }],
   }
   expect(sitesOf(options, false, "newapi").map((s) => s.id)).toEqual(["relay-a"])
   expect(sitesOf(options, false, "sub2api").map((s) => s.id)).toEqual(["s2-example", "relay-s"])
-  expect(sitesOf(options, false, "openai").map((s) => s.id)).toEqual(["o2-example", "relay-o"])
 
   // 同一地址的多个条目只算一个 provider（多账号在同一 provider 下登录）
   const dup = sitesOf({
@@ -370,7 +364,7 @@ test("Sub2API 账号 loader 与 usage 使用站点地址和 Bearer key", async (
   })
 })
 
-test("OpenAI 兼容网关：/v1/models 获取模型、loader 注入 key 与 GPT Codex 身份", async () => {
+test("网关 loader 注入 key、补 GPT Codex 身份与会话头，普通模型保留默认 UA", async () => {
   const seen = []
   await withFetch(async (url, init = {}) => {
     const target = new URL(String(url))
@@ -390,7 +384,7 @@ test("OpenAI 兼容网关：/v1/models 获取模型、loader 注入 key 与 GPT 
     if (target.pathname === "/v1/chat/completions") return json({ id: "x", choices: [] })
     throw new Error(`Unexpected request: ${url}`)
   }, async () => {
-    const plugin = await OpenAIGatewayPlugin(store(), {})
+    const plugin = await NewapiPlugin(store(), {})
     const auth = { type: "api", key: KEY, metadata: { baseURL: BASE } }
     const models = await plugin.provider.models({ models: {} }, { auth })
     expect(Object.keys(models).sort()).toEqual(["deepseek-chat", "gpt-6.1-sol"])
@@ -423,7 +417,7 @@ test("OpenAI 兼容网关：/v1/models 获取模型、loader 注入 key 与 GPT 
 })
 
 test("网关 loader 拒绝向账号站点以外的地址发送凭据", async () => {
-  const plugin = await OpenAIGatewayPlugin(store(), {})
+  const plugin = await NewapiPlugin(store(), {})
   const loader = await plugin.auth.loader(async () => ({
     type: "api", key: KEY, metadata: { baseURL: BASE },
   }))
@@ -537,8 +531,24 @@ test("不同地址各占一个 provider 行，同址账号并入同一 provider 
   })
 })
 
+test("NewAPI provider 使用 New API 图标，Sub2API 不使用 New API 图标", async () => {
+  const { NEWAPI_ICON } = gatewayInternal
+  expect(NEWAPI_ICON.startsWith("data:image/svg+xml,")).toBe(true)
+  expect(decodeURIComponent(NEWAPI_ICON)).toContain("<title>New API</title>")
+
+  const newapi = await NewapiPlugin(store(), {})
+  expect(newapi.auth.icon).toBe(NEWAPI_ICON)
+  const newapiSite = await NewapiSite1(store(), { sites: [{ id: "relay-a", url: BASE }] })
+  expect(newapiSite.auth.icon).toBe(NEWAPI_ICON)
+
+  const sub = await Sub2apiPlugin(store(), {})
+  expect(sub.auth.icon).toBeUndefined()
+  const subSite = await Sub2apiSite1(store(), { sites: [{ id: "s2a", kind: "sub2api", url: BASE }] })
+  expect(subSite.auth.icon).toBeUndefined()
+})
+
 test("网关每个导出函数都返回带 auth 钩子的 provider", async () => {
-  for (const factory of [NewapiPlugin, Sub2apiPlugin, OpenAIGatewayPlugin]) {
+  for (const factory of [NewapiPlugin, Sub2apiPlugin]) {
     const plugin = await factory(store(), {})
     expect(typeof plugin.auth.loader).toBe("function")
     expect(Array.isArray(plugin.auth.methods)).toBe(true)

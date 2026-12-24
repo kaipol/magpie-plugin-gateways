@@ -42,7 +42,6 @@ import { SITES, resolveSite, siteAccount } from "./sites.mjs"
 import {
   NewapiPlugin,
   Sub2apiPlugin,
-  OpenAIGatewayPlugin,
   NewapiSite1,
   NewapiSite2,
   NewapiSite3,
@@ -59,14 +58,6 @@ import {
   Sub2apiSite6,
   Sub2apiSite7,
   Sub2apiSite8,
-  OpenAIGatewaySite1,
-  OpenAIGatewaySite2,
-  OpenAIGatewaySite3,
-  OpenAIGatewaySite4,
-  OpenAIGatewaySite5,
-  OpenAIGatewaySite6,
-  OpenAIGatewaySite7,
-  OpenAIGatewaySite8,
 } from "./gateways.mjs"
 
 const BASE_URL = SITES.xingchi.baseUrl
@@ -3238,14 +3229,13 @@ export const XingchiPlugin = async (input, options = {}) => {
   }
 }
 
-// ---- gateway aggregation providers (NewAPI / Sub2API / OpenAI-compatible) ----
+// ---- gateway aggregation providers (NewAPI / Sub2API) ----
 // Each account is a base URL + API key (plus optional NewAPI dashboard token);
 // accounts pool under one provider or per-site providers configured via the
 // plugin's `sites` option, so Magpie routes across keys/sites for one model.
 export {
   NewapiPlugin,
   Sub2apiPlugin,
-  OpenAIGatewayPlugin,
   NewapiSite1,
   NewapiSite2,
   NewapiSite3,
@@ -3262,12 +3252,4 @@ export {
   Sub2apiSite6,
   Sub2apiSite7,
   Sub2apiSite8,
-  OpenAIGatewaySite1,
-  OpenAIGatewaySite2,
-  OpenAIGatewaySite3,
-  OpenAIGatewaySite4,
-  OpenAIGatewaySite5,
-  OpenAIGatewaySite6,
-  OpenAIGatewaySite7,
-  OpenAIGatewaySite8,
 }
