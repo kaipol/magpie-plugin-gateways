@@ -86,8 +86,11 @@ export function findBrowser(platform = process.platform, env = process.env) {
   return candidates.find((path) => path && existsSync(path)) ?? ""
 }
 
-export function browserUnavailableMessage() {
-  return "未检测到本机安装的 Chrome 或 Edge。服务器/Docker 用户请选择「Xingchi 网页令牌」或运行 `magpie plugin login xingchi 3`，粘贴已登录 xingchiapi.com 的浏览器中 localStorage.auth_token / refresh_token。XINGCHI_BROWSER 只能指向运行 Magpie 的这台机器上已安装的浏览器。"
+export function browserUnavailableMessage(provider = {}) {
+  const id = String(provider.id || "xingchi")
+  const name = String(provider.name || "Xingchi")
+  const host = String(provider.host || "xingchiapi.com")
+  return `未检测到本机安装的 Chrome 或 Edge。服务器/Docker 用户请选择「${name} 网页令牌」或运行 \`magpie plugin login ${id} 3\`，粘贴已登录 ${host} 的浏览器中 localStorage.auth_token / refresh_token。XINGCHI_BROWSER 只能指向运行 Magpie 的这台机器上已安装的浏览器。`
 }
 
 export function freePort() {
@@ -247,11 +250,11 @@ export async function waitForBrowserSession(
 
 export async function openBrowserSession(
   url,
-  { targetPrefix = "https://xingchiapi.com/", profileDir: profileRoot = browserProfileDir() } = {},
+  { targetPrefix = "https://xingchiapi.com/", profileDir: profileRoot = browserProfileDir(), provider } = {},
 ) {
   const browser = findBrowser()
   if (!browser) {
-    throw new Error(browserUnavailableMessage())
+    throw new Error(browserUnavailableMessage(provider))
   }
   const port = await freePort()
   mkdirSync(profileRoot, { recursive: true, mode: 0o700 })

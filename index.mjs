@@ -30,7 +30,10 @@ import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { openBrowserSession } from "./browser.mjs"
-import { countResponsesModelTurns, countUserInputs, isPersonalUserInput, packResponsesHistory } from "./history.mjs"
+import {
+  EXECUTION_BATCH_TOOL_CALLS, countResponsesModelTurns, countToolCalls, countUserInputs,
+  isPersonalUserInput, packResponsesBatch, packResponsesHistory,
+} from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { bufferStreamResponse, inspectStreamTurnLimit } from "./stream-limits.mjs"
 import {
@@ -954,10 +957,16 @@ function itemText(item) {
   return ""
 }
 
+function batchSessionUuid(seed, tag, index) {
+  const hex = createHash("sha256").update(`${seed}|${tag}|${index}`).digest("hex").slice(0, 32)
+  const variant = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16)
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
 // 把 Responses 请求体改写成网关能接受的形式。
 function normalizeResponsesBody(text, {
   historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, forceXhigh = false,
-  aggressive = false, userInputOnly = false, repackQuantum,
+  aggressive = false, userInputOnly = false, repackQuantum, batch,
 } = {}) {
   let body
   try {
@@ -1012,7 +1021,22 @@ function normalizeResponsesBody(text, {
     }
   }
 
-  if (historyPacking) {
+  // 执行批次：上游按 instructions / 首条用户消息 / prompt_cache_key 关联旧轨迹。
+  // 批次切换时把 input 换成带批次编号的新任务摘要 + 最近成对的原生工具记录，
+  // 并确定性轮换 prompt_cache_key；请求头由 loader 按同一批次轮换。
+  const batched = Boolean(batch && Number.isSafeInteger(batch.index) && batch.index >= 1)
+  if (batched) {
+    if (Array.isArray(body.input) || typeof body.input === "string") {
+      body.input = packResponsesBatch(body.input, { batch: batch.index, ref: batch.ref })
+    }
+    if (batch.seed) body.prompt_cache_key = batchSessionUuid(batch.seed, "prompt_cache_key", batch.index)
+    if (batch.ref && typeof body.instructions === "string" && body.instructions.trim()) {
+      body.instructions = `${body.instructions}
+
+[execution batch ${batch.index} · ${batch.ref}]`
+    }
+  }
+  if (historyPacking && !batched) {
     body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
   }
   return JSON.stringify(body)
@@ -1284,9 +1308,10 @@ async function persistPanelSession(input, auth, renewed, providerId) {
 }
 
 // 浏览器登录：起一个浏览器窗口，用户正常登录，插件用 CDP 取回面板令牌。
-async function browserAuthorize({ panelBase, userAgent, loginSite, name, autoProvisionKeys = false }) {
+async function browserAuthorize({ panelBase, userAgent, loginSite, id, name, autoProvisionKeys = false }) {
   const session = await openBrowserSession(`${loginSite}/login`, {
     targetPrefix: `${loginSite}/`,
+    provider: { id, name, host: new URL(loginSite).host },
   })
   return {
     url: "",
@@ -1604,6 +1629,7 @@ export const _internal = {
   DEFAULT_UA,
   CODEX_UA,
   hasCurrentCodexUserAgent,
+  batchSessionUuid,
 }
 
 // 只缓冲 Responses 的 SSE。Chat Completions 用 [DONE] 结束，现有扫描器
@@ -1676,6 +1702,8 @@ function bufferedReplyResponse(fetched, buffered) {
 }
 
 const userTurnWindows = new Map()
+// 按会话记录被上游限流后强制推进到的执行批次，后续请求沿用同一批次标识。
+const sessionBatchFloors = new Map()
 
 function userInputFingerprint(item) {
   return createHash("sha256").update(JSON.stringify(item)).digest("hex")
@@ -1756,6 +1784,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   const modelTurnLimits = site.turnLimit?.modelActions !== false
   // 站点已知的模型轮数上限：打包时用它兜底，并留 5 轮余量。
   // 可用 presetTurnLimits=false 关掉，只依赖上游反馈动态学习。
+  const batchSwitching = historyPacking && options?.batchSwitching !== false &&
+    (site.executionBatches === true || options?.batchSwitching === true)
   const presetTurnLimits = options?.presetTurnLimits !== false
   const presetModelTurns = presetTurnLimits && site.turnLimit?.unit === "model" && isTurnLimit(site.turnLimit.max)
     ? site.turnLimit.max : undefined
@@ -1820,7 +1850,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           type: "oauth",
           label: `${site.name} 浏览器登录${site.checkin ? "（可自动签到）" : ""}`,
           authorize: async () => {
-            const login = await browserAuthorize({ panelBase, userAgent, loginSite, name: site.name, autoProvisionKeys })
+            const login = await browserAuthorize({ panelBase, userAgent, loginSite, id: site.id, name: site.name, autoProvisionKeys })
             return { ...login, callback: async () => siteAccount(await login.callback(), site) }
           },
         },
@@ -1828,22 +1858,18 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           type: "api",
           label: `${site.name} API key`,
           placeholder: "sk-…",
-          ...(site.id === "xingchi" ? {} : {
-            prompts: [{ type: "password", key: "apiKey", message: `${site.name} API key`, placeholder: "sk-…" }],
-            async authorize(inputs) {
-              const key = String(inputs?.apiKey ?? "").trim()
-              if (!key) return { type: "failed", error: "缺少 API key" }
-              return siteAccount({ type: "success", key }, site)
-            },
-          }),
+          prompts: [{ type: "password", key: "apiKey", message: `${site.name} API key`, placeholder: "sk-…" }],
+          async authorize(inputs) {
+            const key = String(inputs?.apiKey ?? "").trim()
+            if (!key) return { type: "failed", error: "缺少 API key" }
+            return siteAccount({ type: "success", key }, site)
+          },
         },
         {
           // 网页令牌方式：签到需要面板的 JWT，API key 干不了这事。
           // 面板登录被 Turnstile 守着，只能让用户从浏览器里复制令牌。
           type: "api",
-          label: site.id === "xingchi"
-            ? "Xingchi 网页令牌（服务器/Docker 可用，无需浏览器，可自动签到）"
-            : `${site.name} 网页令牌${site.checkin ? "（可自动签到）" : ""}`,
+          label: `${site.name} 网页令牌（服务器/Docker 可用，无需浏览器${site.checkin ? "，可自动签到" : ""}）`,
           prompts: [
             {
               type: "password",
@@ -2141,7 +2167,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           if (!renewed) {
             return {
               outcome: "failed",
-              message: `${site.name} 网页会话已过期，请运行 magpie plugin login xingchi 并选择该站点重新登录`,
+              message: `${site.name} 网页会话已过期，请运行 magpie plugin login ${site.id} 并重新选择「网页令牌」登录`,
             }
           }
           token = renewed.accessToken
@@ -2516,6 +2542,28 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             let encode
             let canPack = false
             let maxRequested = false
+            let batchEnabled = false
+            let batchIndex = 0
+            let batchSeed = ""
+            let batchRef = ""
+            let batchRetried = 0
+            const applyBatchHeaders = (index) => {
+              if (!batchEnabled || index < 1 || claudeRequest || !credentialAllowed) return
+              headers.set("session-id", batchSessionUuid(batchSeed, "session-id", index))
+              headers.set("thread-id", batchSessionUuid(batchSeed, "thread-id", index))
+              headers.set("x-client-request-id", batchSessionUuid(batchSeed, "x-client-request-id", index))
+              if (headers.has("x-session-id")) headers.set("x-session-id", batchSessionUuid(batchSeed, "x-session-id", index))
+              if (headers.has("session_id")) headers.set("session_id", batchSessionUuid(batchSeed, "session_id", index))
+            }
+            const serializeRequest = async (extras = {}, index = batchIndex) => {
+              serialized = normalizeResponsesBody(originalText, {
+                ...(await packingOptions()),
+                batch: batchEnabled ? { index, ref: batchRef, seed: batchSeed } : undefined,
+                ...extras,
+              })
+              body = encode(serialized)
+              applyBatchHeaders(index)
+            }
             const packingOptions = async () => {
               const learnedTurns = scope ? await turnLimits.get(scope) : undefined
               const maxTurns = isTurnLimit(learnedTurns) ? learnedTurns : userTurnLimit?.max
@@ -2592,8 +2640,42 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   }
                 }
               } catch {}
-              serialized = normalizeResponsesBody(originalText, await packingOptions())
-              body = encode(serialized)
+              if (batchSwitching && credentialAllowed && !claudeRequest) {
+                try {
+                  const parsedForBatch = JSON.parse(originalText)
+                  const originalInput = parsedForBatch?.input
+                  batchEnabled = Array.isArray(originalInput) || typeof originalInput === "string"
+                  if (batchEnabled) {
+                    const toolCalls = countToolCalls(Array.isArray(originalInput) ? originalInput : [])
+                    const deterministic = Math.floor(toolCalls / EXECUTION_BATCH_TOOL_CALLS)
+                    const givenSession = [
+                      headers.get("x-magpie-session"), headers.get("session-id"), headers.get("session_id"),
+                      headers.get("thread-id"), headers.get("x-session-id"), headers.get("x-opencode-session"),
+                    ].map(value => String(value ?? "").trim()).find(Boolean) || ""
+                    let firstText = ""
+                    if (Array.isArray(originalInput)) {
+                      const firstUser = originalInput.find(item => item?.role === "user")
+                      firstText = firstUser ? itemText(firstUser) : ""
+                    } else {
+                      firstText = String(originalInput ?? "")
+                    }
+                    const seedSource = givenSession ||
+                      String(parsedForBatch?.prompt_cache_key ?? "").trim() ||
+                      [
+                        requestModel,
+                        firstText.slice(0, 4000),
+                        typeof parsedForBatch?.instructions === "string" ? parsedForBatch.instructions.slice(0, 2000) : "",
+                      ].join("\n")
+                    batchSeed = createHash("sha256").update(seedSource).digest("hex")
+                    batchRef = batchSeed.slice(0, 12)
+                    const floor = sessionBatchFloors.get(batchSeed) ?? 0
+                    batchIndex = Math.max(deterministic, floor)
+                  }
+                } catch {
+                  batchEnabled = false
+                }
+              }
+              await serializeRequest()
               replayable = true
 
               // 路由区分（限轮数侧）：发往限轮数供应商的长会话在上游调用前就
@@ -2689,6 +2771,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               const sentModels = countResponsesModelTurns(sentHistory)
               const rememberFeedback = async feedback => {
                 if (!conversationLimits || !feedback) return
+                if (feedback.metric === "call") return
                 if (feedback.metric === "user") return turnLimits.remember(scope, feedback.limit)
                 if (!modelTurnLimits) return
                 if (feedback.limit === undefined && sentModels === 0) return
@@ -2843,9 +2926,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               // 上游明确说不支持 max：同一次请求降级 xhigh 再试一次。
               if (maxRequested && !maxRetried && !claudeRequest && !outputStarted && rejectsMaxEffort(errorText)) {
                 maxRetried = true
-                const limits = await packingOptions()
-                serialized = normalizeResponsesBody(originalText, { ...limits, forceXhigh: true })
-                body = encode(serialized)
+                await serializeRequest({ forceXhigh: true })
                 if (res.body) await res.body.cancel().catch(() => {})
                 continue
               }
@@ -2855,6 +2936,19 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               }
               if (scope && feedback !== undefined) {
                 await rememberFeedback(feedback)
+                const batchLimitMessage = /本会话累计调用已达\s*\d+\s*次上限|当前会话已达\s*\d+\s*轮上限/i.test(errorText)
+                // 上游按旧会话前缀/调用次数计数时，重新切一个执行批次（新任务摘要 +
+                // 最近成对工具、轮换 prompt_cache_key 与 session/thread 头）再试一次。
+                if (batchEnabled && replayable && !claudeRequest && !multipart && !outputStarted && !incompleteError &&
+                    !batchRetried && (feedback.metric === "call" || batchLimitMessage)) {
+                  batchRetried++
+                  const nextBatch = Math.max(1, batchIndex + 1)
+                  batchIndex = nextBatch
+                  sessionBatchFloors.set(batchSeed, Math.max(sessionBatchFloors.get(batchSeed) ?? 0, nextBatch))
+                  await serializeRequest({}, batchIndex)
+                  if (res.body) await res.body.cancel().catch(() => {})
+                  continue
+                }
                 // 路由区分（限轮数侧）：打包重试没有成功、或打包已关闭时，
                 // 上游的轮次拒绝不原样抛 400——转成零输出 502，
                 // 路由组会换到不限轮数成员，而不是把轮次错误打到当前会话上。
@@ -2865,7 +2959,10 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 }
                 if (historyPacking && !turnRetried && !outputStarted) {
                   const limits = await packingOptions()
-                  const retry = normalizeResponsesBody(originalText, limits)
+                  const retry = normalizeResponsesBody(originalText, {
+                    ...limits,
+                    batch: batchEnabled ? { index: batchIndex, ref: batchRef, seed: batchSeed } : undefined,
+                  })
                   const packed = JSON.parse(retry).input
                   const packedUsers = countUserInputs(packed, { includeToolResults: !limits.userInputOnly })
                   if (Array.isArray(packed) &&
@@ -2875,6 +2972,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     turnRetried = true
                     serialized = retry
                     body = encode(retry)
+                    applyBatchHeaders(batchIndex)
                     if (res.body) await res.body.cancel().catch(() => {})
                     continue
                   }
@@ -3148,7 +3246,7 @@ async function singleSitePlugin(input, options, site) {
 }
 
 // 每个站点是独立供应商，登录、账号、额度、签到和模型 id 都各自分开：
-//   magpie plugin login xingchi|chatflowsai|omniai
+//   magpie plugin login xingchi|chatflowsai|omniai|apifuli|apikey-casa|qingxiang|openminds|agi|keyruo|pirten|jarvisai
 //   xingchi/gpt-5.6、chatflowsai/…、omniai/…
 export const ChatflowsAIPlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.chatflowsai)
@@ -3179,6 +3277,11 @@ export const AGIPlugin = (input, options = {}) =>
 // KEY RUO（api.keyruo.com）：没有签到；按 105 个模型轮数上限学习并打包历史。
 export const KeyRuoPlugin = (input, options = {}) =>
   singleSitePlugin(input, options, SITES.keyruo)
+
+// Pirten（free.pirten.com）：没有签到；上游按模型回复轮数限制会话，
+// 接近 78~80 轮或上下文接近 180K~200K tokens 时通过 Codex 续接钩子自动交接。
+export const PirtenPlugin = (input, options = {}) =>
+  singleSitePlugin(input, options, SITES.pirten)
 
 // JarvisAI（jarvisai.to）：福利签到，不启用轮次学习与历史封装。
 export const JarvisAIPlugin = (input, options = {}) =>

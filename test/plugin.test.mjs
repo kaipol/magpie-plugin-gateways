@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { AGIPlugin, ApikeyCasaPlugin, ApifuliPlugin, ChatflowsAIPlugin, JarvisAIPlugin, KeyRuoPlugin, OmniAIPlugin, OpenMindsPlugin, QingxiangPlugin, _internal, XingchiPlugin } from "../index.mjs"
+import { AGIPlugin, ApikeyCasaPlugin, ApifuliPlugin, ChatflowsAIPlugin, JarvisAIPlugin, KeyRuoPlugin, OmniAIPlugin, OpenMindsPlugin, PirtenPlugin, QingxiangPlugin, _internal, XingchiPlugin } from "../index.mjs"
 import {
   browserArgs,
   browserProfileDir,
@@ -720,7 +720,7 @@ test("checkin 钩子也认 oauth 型账号", async () => {
   }
 })
 
-test("十个站点各自是独立供应商，各提供三种登录方式", async () => {
+test("十一个站点各自是独立供应商，各提供三种登录方式", async () => {
   for (const [factory, id, name] of [
     [XingchiPlugin, "xingchi", "Xingchi"],
     [ChatflowsAIPlugin, "chatflowsai", "ChatflowsAI"],
@@ -731,6 +731,7 @@ test("十个站点各自是独立供应商，各提供三种登录方式", async
     [OpenMindsPlugin, "openminds", "OpenMinds"],
     [AGIPlugin, "agi", "AGI"],
     [KeyRuoPlugin, "keyruo", "KEY RUO"],
+    [PirtenPlugin, "pirten", "Pirten"],
     [JarvisAIPlugin, "jarvisai", "JarvisAI"],
   ]) {
     const plugin = await factory({}, {})
@@ -745,8 +746,12 @@ test("十个站点各自是独立供应商，各提供三种登录方式", async
     expect(labels[0]).toContain("浏览器登录")
     expect(plugin.auth.methods[0].type).toBe("oauth")
     expect(plugin.auth.methods[0].authorize).toBeDefined()
+    expect(plugin.auth.methods[1].authorize).toBeDefined()
+    expect(plugin.auth.methods[2].authorize).toBeDefined()
     // 浏览器登录没有 prompts（自己开浏览器），另外两种有
     expect(plugin.auth.methods[0].prompts).toBeUndefined()
+    expect(plugin.auth.methods[1].prompts?.length).toBe(1)
+    expect(plugin.auth.methods[2].prompts?.length).toBe(3)
   }
 })
 

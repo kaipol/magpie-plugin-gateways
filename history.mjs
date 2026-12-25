@@ -294,3 +294,161 @@ function requestText(item) {
   if (!parts.length || !parts.every(part => part?.type === "input_text" && typeof part.text === "string")) return ""
   return CURRENT_REQUEST_HEADER + parts.map(part => part.text).join("\n\n") + CURRENT_REQUEST_MARK
 }
+
+// ---- 长会话执行批次（上游按提示词/历史前缀识别会话时使用） -----------------
+// 上游会把 prompt_cache_key（调用次数）或对话历史前缀（轮数）当成同一会话的轨迹，
+// 只重排历史仍会撞上上限。每满约 20 个工具调用切一个执行批次：把更早的历史压成
+// 带批次编号的任务摘要，只保留最近成对的原生工具调用/返回，并由调用方按批次轮换
+// prompt_cache_key 与 session/thread 头。
+export const EXECUTION_BATCH_TOOL_CALLS = 20
+export const BATCH_RECENT_TOOL_PAIRS = 10
+
+function batchText(item) {
+  if (typeof item === "string") return item.trim()
+  if (!item || typeof item !== "object") return ""
+  const content = item.content
+  if (typeof content === "string") return content.trim()
+  if (!Array.isArray(content)) return ""
+  return content
+    .flatMap(part => typeof part === "string" ? [part]
+      : ["text", "input_text", "output_text"].includes(part?.type) && typeof part.text === "string" ? [part.text] : [])
+    .join("\n").trim()
+}
+
+function batchClip(text, max) {
+  const value = String(text ?? "")
+  if (value.length <= max) return value
+  const half = Math.floor((max - 16) / 2)
+  return `${value.slice(0, half)}\n…\n${value.slice(-half)}`
+}
+
+export function countToolCalls(input) {
+  if (!Array.isArray(input)) return 0
+  return input.filter(item => typeof item?.type === "string" && item.type.endsWith("_call")).length
+}
+
+function batchSummaryText(archived, { batch, ref, latestUser, toolCallCount }) {
+  const users = archived
+    .filter(item => isPersonalUserInput(item))
+    .map(batchText)
+    .filter(Boolean)
+  const earlier = latestUser ? users.filter(text => text !== latestUser) : users.slice(0, -1)
+  const constraintPattern = /更正|纠正|必须|不要|禁止|约束|只允许|correction|constraint|\b(?:must|never|always)\b/i
+  const picked = []
+  const seen = new Set()
+  for (const text of [...earlier.slice(-6), ...earlier.filter(t => constraintPattern.test(t)).slice(-6)]) {
+    const clipped = batchClip(text, 480)
+    if (!seen.has(clipped)) {
+      seen.add(clipped)
+      picked.push(clipped)
+    }
+  }
+  const calls = archived.filter(item => typeof item?.type === "string" && item.type.endsWith("_call"))
+  const names = [...new Set(calls.map(call => typeof call?.name === "string" ? call.name : "").filter(Boolean))].slice(-8)
+  const lines = [
+    `[EXECUTION BATCH ${batch}${ref ? ` · ${ref}` : ""}]`,
+    "This is a new execution batch of the same ongoing task. Earlier history was compacted into this brief; " +
+      "continue from the current request and the recent native tool calls and results that follow. " +
+      "Do not repeat steps already completed, and keep earlier requirements and corrections.",
+  ]
+  const latest = latestUser || users.at(-1) || ""
+  if (latest) lines.push(`Current task / latest user request:\n${batchClip(latest, 2400)}`)
+  if (picked.length) lines.push(`Earlier user requirements and constraints:\n${picked.map(text => `- ${text}`).join("\n")}`)
+  const toolCount = Number.isSafeInteger(toolCallCount) ? toolCallCount : calls.length
+  if (toolCount > 0) {
+    lines.push(`Earlier completed tool calls: ${toolCount}${names.length ? ` (recent tools: ${names.join(", ")})` : ""}.`)
+  }
+  return lines.join("\n\n")
+}
+
+export function packResponsesBatch(input, {
+  batch, ref = "", recentPairs = BATCH_RECENT_TOOL_PAIRS, batchToolCalls = EXECUTION_BATCH_TOOL_CALLS,
+} = {}) {
+  if (typeof input === "string") {
+    if (!input.trim()) return input
+    input = [{ role: "user", content: [{ type: "input_text", text: input }] }]
+  }
+  if (!Array.isArray(input)) return input
+  const batchIndex = Number.isSafeInteger(batch) ? batch : 0
+  if (batchIndex < 1) return input
+
+  const callIndices = []
+  const callsById = new Map()
+  const outputs = new Set()
+  const ids = new Map()
+  const bundleStarts = []
+  let activeBundle
+  for (let index = 0; index < input.length; index++) {
+    const item = input[index]
+    if (typeof item?.type === "string" && item.type.endsWith("_call")) callIndices.push(index)
+    if (item?.role === "user" || item?.type === "reasoning") activeBundle = item.type === "reasoning" ? index : undefined
+    if (typeof item?.type === "string" && item.type.endsWith("_call")) activeBundle ??= index
+    bundleStarts[index] = activeBundle ?? index
+    if (item?.type?.endsWith("_output")) activeBundle = undefined
+    if (typeof item?.call_id === "string") {
+      if (item.type?.endsWith("_output")) outputs.add(item.call_id)
+      else callsById.set(item.call_id, index)
+    }
+    if (typeof item?.id === "string" && item.type !== "item_reference") ids.set(item.id, index)
+  }
+
+  const totalCalls = callIndices.length
+  let cut
+  if (totalCalls > 0) {
+    const keepPairs = Number.isSafeInteger(recentPairs) && recentPairs > 0 ? recentPairs : BATCH_RECENT_TOOL_PAIRS
+    const keepFrom = Math.max(0, totalCalls - keepPairs)
+    cut = callIndices[keepFrom]
+    if (bundleStarts[cut] < cut) cut = bundleStarts[cut]
+  } else {
+    const userIndices = []
+    for (let index = 0; index < input.length; index++) {
+      if (isPersonalUserInput(input[index])) userIndices.push(index)
+    }
+    if (userIndices.length) {
+      const start = Math.max(0, userIndices.length - 2)
+      cut = userIndices[start]
+      if (cut === 0 && userIndices.length > 2) cut = 1
+    } else {
+      cut = input.length > 1 ? 1 : 0
+    }
+  }
+  if (!Number.isSafeInteger(cut) || cut <= 0) return input
+
+  // 未完成的调用、条目引用和工具输出依赖不能被分到归档两侧。
+  const turnStart = index => bundleStarts[index] ?? index
+  for (const [callId, index] of callsById) {
+    if (index < cut && !outputs.has(callId)) cut = Math.min(cut, turnStart(index))
+  }
+  let previousCut
+  do {
+    previousCut = cut
+    for (let index = cut; index < input.length; index++) {
+      const item = input[index]
+      const target = item?.type === "item_reference"
+        ? ids.get(item.id)
+        : item?.type?.endsWith("_output")
+          ? callsById.get(item.call_id)
+          : undefined
+      if (target !== undefined && target < cut) cut = Math.min(cut, turnStart(target))
+    }
+  } while (cut < previousCut)
+  if (!Number.isSafeInteger(cut) || cut <= 0) return input
+
+  let latestUser = ""
+  for (let index = input.length - 1; index >= 0; index--) {
+    if (isPersonalUserInput(input[index])) {
+      latestUser = batchText(input[index])
+      if (latestUser) break
+    }
+  }
+  const summary = batchSummaryText(input.slice(0, cut), {
+    batch: batchIndex,
+    ref,
+    latestUser,
+    toolCallCount: callIndices.filter(index => index < cut).length,
+  })
+  return [
+    { role: "user", content: [{ type: "input_text", text: summary }] },
+    ...input.slice(cut),
+  ]
+}

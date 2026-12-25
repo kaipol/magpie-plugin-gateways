@@ -141,6 +141,21 @@ export const SITES = Object.freeze({
     turnLimit: Object.freeze({ unit: "model", max: 105 }),
     panelUsageAuthoritative: true,
   }),
+  pirten: Object.freeze({
+    id: "pirten",
+    name: "Pirten",
+    baseUrl: "https://free.pirten.com/v1",
+    panelSite: "https://free.pirten.com",
+    // 没有签到活动（Sub2API 面板，仅接入模型、余额与计费）。
+    // 上游按会话限制模型回复轮数；长会话接近 78~80 轮或上下文接近 180K~200K tokens
+    // 时由 Codex 续接钩子自动交接（见 scripts/codex-handoff.mjs）。
+    turnLimit: Object.freeze({ unit: "model", max: 80 }),
+    handoff: Object.freeze({ turnThreshold: 78, contextTokens: 180000 }),
+    // 上游按独立会话指纹/前缀累计 100 次调用与 100 轮记录，
+    // 每约 20 次工具调用切一个执行批次并轮换会话标识。
+    executionBatches: true,
+    panelUsageAuthoritative: true,
+  }),
   jarvisai: Object.freeze({
     id: "jarvisai",
     name: "JarvisAI",

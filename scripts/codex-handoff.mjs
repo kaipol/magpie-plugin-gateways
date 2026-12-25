@@ -39,6 +39,8 @@ export async function readHandoffTranscript(lines, sessionId) {
   const turns = new Map()
   let provider
   let effort
+  let contextTokens
+  let contextWindow
   for await (const line of lines) {
     let record
     try { record = JSON.parse(line) } catch { continue }
@@ -47,6 +49,18 @@ export async function readHandoffTranscript(lines, sessionId) {
       provider = payload.model_provider
     }
     if (record?.type === "turn_context" && typeof payload?.effort === "string") effort = payload.effort
+    if (record?.type === "event_msg" && payload?.type === "token_count") {
+      const info = payload.info ?? {}
+      const last = info.last_token_usage
+      if (last && typeof last === "object") {
+        const input = Number(last.input_tokens)
+        const output = Number(last.output_tokens)
+        const total = Number(last.total_tokens ?? ((Number.isFinite(input) ? input : 0) + (Number.isFinite(output) ? output : 0)))
+        if (Number.isFinite(total) && total > 0) contextTokens = total
+      }
+      const windowSize = Number(info.model_context_window)
+      if (Number.isFinite(windowSize) && windowSize > 0) contextWindow = windowSize
+    }
     if (record?.type !== "event_msg" || payload?.type !== "item_completed" ||
         payload.thread_id !== sessionId || !payload.turn_id) continue
     const item = payload.item
@@ -75,7 +89,7 @@ export async function readHandoffTranscript(lines, sessionId) {
     .filter(text => /更正|纠正|必须|不要|禁止|约束|只允许|correction|constraint|\b(?:must|never|always)\b/i.test(text))
     .slice(-8)
   const earlier = [...early, ...constraints, ...later.slice(recentStart)].map(text => shortened(text, 480))
-  return { provider, effort, count: all.length, context: { original, earlier, recent } }
+  return { provider, effort, count: all.length, contextTokens, contextWindow, context: { original, earlier, recent } }
 }
 
 export function appServer(command = "codex", args = ["app-server", "--listen", "stdio://"]) {
@@ -197,8 +211,24 @@ export async function readHandoffTurnLimit(model, directory, baseUrl = SITES.xin
   return limits.length ? Math.min(...limits) : undefined
 }
 
+export async function readHandoffPolicy(model, directory, baseUrl = SITES.xingchi.baseUrl, settings = {}) {
+  const routed = typeof model === "string" ? model.match(ROUTED_MODEL) : null
+  if (!routed) return undefined
+  let site
+  try { site = resolveSite(routed[1]) } catch {}
+  const handoff = site?.handoff ?? {}
+  const observed = await readHandoffTurnLimit(model, directory, baseUrl)
+  const preset = settings?.presetTurnLimits !== false && isTurnLimit(site?.turnLimit?.max) ? site.turnLimit.max : undefined
+  const limit = observed ?? (site?.handoff ? preset : undefined)
+  const turnThreshold = isTurnLimit(handoff.turnThreshold) ? handoff.turnThreshold
+    : (isTurnLimit(limit) && limit >= 2 ? Math.max(2, limit - 5) : undefined)
+  const contextTokens = Number.isSafeInteger(handoff.contextTokens) && handoff.contextTokens > 0
+    ? handoff.contextTokens : undefined
+  return { limit, turnThreshold, contextTokens }
+}
+
 export async function runHandoff(event, { mode, project, stateDir, connect = appServer, openThread,
-  getTurnLimit = async () => undefined }) {
+  getTurnLimit = async () => undefined, getPolicy = async () => undefined }) {
   if (mode === "off" || event?.hook_event_name !== "Stop" || event.stop_hook_active ||
       !ID.test(event.session_id ?? "") || typeof event.model !== "string" || !ROUTED_MODEL.test(event.model) ||
       typeof event.cwd !== "string" || !isAbsolute(event.cwd) || typeof event.transcript_path !== "string" ||
@@ -208,15 +238,29 @@ export async function runHandoff(event, { mode, project, stateDir, connect = app
   const lines = createInterface({ input: createReadStream(event.transcript_path), crlfDelay: Infinity })
   const history = await readHandoffTranscript(lines, event.session_id)
   if (history.provider !== "magpie") return {}
-  const limit = await getTurnLimit(event.model)
-  if (!isTurnLimit(limit) || limit < 2) {
+  const policy = await getPolicy(event.model)
+  const limit = isTurnLimit(policy?.limit) ? policy.limit : await getTurnLimit(event.model)
+  // The handoff's own first round must not immediately trigger another handoff.
+  const threshold = isTurnLimit(policy?.turnThreshold) ? policy.turnThreshold
+    : (isTurnLimit(limit) && limit >= 2 ? Math.max(2, limit - 5) : undefined)
+  const contextThreshold = Number.isSafeInteger(policy?.contextTokens) && policy.contextTokens > 0
+    ? policy.contextTokens : undefined
+  if (!isTurnLimit(threshold) && contextThreshold === undefined) {
     return mode === "preview" ? { systemMessage: `网关会话已有 ${history.count} 个 Codex 用户回合；当前没有可用的轮次上限观察值，没有创建续接会话。` } : {}
   }
-  // The handoff's own first round must not immediately trigger another handoff.
-  const threshold = Math.max(2, limit - 5)
-  if (history.count < threshold) return {}
+  const turnReached = isTurnLimit(threshold) && history.count >= threshold
+  const contextReached = contextThreshold !== undefined && Number.isFinite(history.contextTokens) &&
+    history.contextTokens >= contextThreshold
+  if (!turnReached && !contextReached) return {}
   if (mode === "preview") {
-    return { systemMessage: `网关会话已有 ${history.count} 个 Codex 用户回合；已观察上限 ${limit}，续接阈值 ${threshold}。自动续接预览，没有创建会话。` }
+    const details = []
+    if (isTurnLimit(limit)) details.push(`已观察上限 ${limit}`)
+    if (isTurnLimit(threshold)) details.push(`续接阈值 ${threshold}`)
+    if (contextThreshold !== undefined) {
+      const current = Number.isFinite(history.contextTokens) ? history.contextTokens : "未知"
+      details.push(`上下文阈值 ${contextThreshold} tokens（当前约 ${current}）`)
+    }
+    return { systemMessage: `网关会话已有 ${history.count} 个 Codex 用户回合；${details.join("，")}。自动续接预览，没有创建会话。` }
   }
   if (mode !== "auto") return {}
 
@@ -316,6 +360,7 @@ async function main() {
     const stateDir = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "xingchi-handoff")
     console.log(JSON.stringify(await runHandoff(event, { mode, project, stateDir, openThread,
       getTurnLimit: model => readHandoffTurnLimit(model, dirname(configFile), settings.baseUrl),
+      getPolicy: model => readHandoffPolicy(model, dirname(configFile), settings.baseUrl, settings),
     })))
   } catch (error) {
     console.log(JSON.stringify({ systemMessage: `网关自动续接未运行：${error.code || "请检查钩子输入和项目路径"}。` }))

@@ -319,6 +319,10 @@ test("headless browser error points directly to web-token sign-in", () => {
   expect(message).toContain("magpie plugin login xingchi 3")
   expect(message).toContain("localStorage.auth_token")
   expect(message).toContain("本机")
+  const pirten = browserUnavailableMessage({ id: "pirten", name: "Pirten", host: "free.pirten.com" })
+  expect(pirten).toContain("Pirten 网页令牌")
+  expect(pirten).toContain("magpie plugin login pirten 3")
+  expect(pirten).toContain("free.pirten.com")
 })
 
 test("web-token method is visibly marked for server and Docker users", async () => {

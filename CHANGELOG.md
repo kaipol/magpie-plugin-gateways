@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.15.0 (2026-12-25)
+
+### Added
+
+- 新增 Pirten（`free.pirten.com`）独立供应商（`PirtenPlugin`）：无签到活动，接入 Sub2API 面板登录、API key、额度与模型列表；预设 80 轮模型上限。
+- Codex 自动续接支持上下文阈值：从转录 `token_count` 读取 `last_token_usage` 与 `model_context_window`；Pirten 在 78 个用户回合或 180K tokens 时触发交接，原有站点仍按观察上限减 5 轮。
+- Pirten 默认启用执行批次切换：每约 20 次工具调用把出站 `input` 改写为带批次编号的任务摘要 + 最近 10 对原生工具调用/返回，并确定性轮换 `prompt_cache_key`、`session-id`、`thread-id`、`x-client-request-id` 等会话标识；其他站点可用 `batchSwitching: true` 开启。
+- 轮次解析新增“本会话累计调用已达 N 次上限”（`metric: "call"`）与“当前会话已达 N 轮上限”，命中后强制推进到下一执行批次重试一次。
+
+### Changed
+
+- 登录命令提示与网页令牌标签改为按供应商生成（`magpie plugin login <provider> 3`、过期提示使用实际供应商 id）；Xingchi API key 方式也补齐 prompts 与 authorize，与其他供应商一致。
+- README、package 元数据与测试站点矩阵更新为 11 个固定供应商。
+
+
 ## 0.14.0 (2026-12-23)
 
 ### Added
