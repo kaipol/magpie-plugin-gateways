@@ -30,8 +30,10 @@ export function parseTurnFeedback(payload) {
   // 有的站点把轮数上限报成 invalid_request_error，只认消息里的明确措辞。
   const modelTurnMessage =
     /(?:模型\s*(?:已\s*)?回复|已回复)\s*\d+\s*轮[^。.!?]*(?:上限|达到)|(?:has\s+)?reached\s+\d+\s+model\s+(?:turns?|rounds?)/i.test(message)
+  // 只认“会话累计调用”，不能把“账号每日累计调用”或普通每分钟限流当成会话上限。
   const callLimitMessage =
-    /(?:本)?会话累计调用已达\s*\d+\s*次\s*(?:上限|限制)|session\s+(?:api\s+)?calls?\s+(?:has\s+)?reached\s+\d+\s*(?:limit)?/i.test(message)
+    /(?:本|当前|单个)?会话(?:的)?累计调用(?:次数)?已(?:达到?|超过)\s*\d+\s*次(?:\s*调用)?\s*(?:上限|限制)/i.test(message) ||
+    /session\s+(?:api\s+)?calls?\s+(?:has\s+)?reached\s+\d+\s*(?:limit)?/i.test(message)
   const reachedTurnLimitMessage =
     /(?:当前)?会话已达\s*\d+\s*轮\s*(?:上限|限制)|session\s+(?:has\s+)?reached\s+(?:the\s+)?\d+\s+(?:turn|round)s?\s+limit/i.test(message)
   const accepted = code === "session_turn_limit_exceeded" ||
@@ -47,6 +49,14 @@ export function parseTurnFeedback(payload) {
     if (limit !== undefined) return { metric: name.includes("model") ? "model" : metric, limit }
   }
   if (!message) return undefined
+  if (metric === "call") {
+    const calls = matchingNumber(message, [
+      /已(?:达到?|超过)\s*(\d+)\s*次/gi,
+      /(\d+)\s*次(?:\s*调用)?\s*(?:上限|限制)/gi,
+      /\breached\s+(\d+)\s*(?:api\s+)?calls?\b/gi,
+    ])
+    return calls == null ? undefined : { metric, limit: calls }
+  }
   const explicit = matchingNumber(message, [
     /(?:上限|限制)\s*(?:为|是|[:：])?\s*(\d+)\s*轮/gi,
     /(\d+)\s*轮\s*(?:上限|限制)/gi,

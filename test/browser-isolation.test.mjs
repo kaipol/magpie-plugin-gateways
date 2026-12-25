@@ -39,4 +39,4 @@ test("每次登录使用空白 profile，关闭后只清理本次目录", async 
     else process.env.XINGCHI_BROWSER = previousBrowser
     rmSync(root, { recursive: true, force: true })
   }
-})
+}, 30000)

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.16.0 (2026-12-26)
+
+### Changed
+
+- **Pirten 默认改为保留原始会话（`preserveHistory: true`）**：不再默认提前打包历史、不再默认每 20 次工具调用切执行批次或轮换 `prompt_cache_key`/`session-id` 等标识，也不预拦截长会话转 502。上游报「会话累计调用已达 N 次上限」（含「当前会话」「单个会话」，429 或 400）或「会话已达 N 轮上限」时原样返回，不重排重试。
+  - 原因：Pirten 按会话长度与真实工具使用考核账号通过率；早期把工具调用折叠成摘要文本和自动拆分会话的方案（上游已于提交 `811b5be` 移除）会丢失原始用户/工具结构，且让模型难以在上下文里准确自数已完成轮数，不利于「同一会话内连续完成 15~100 轮助手回复（含工具调用）」这类要求与通过率。
+  - `batchSwitching` 改为所有站点默认关闭、独立 `batchSwitching: true` 显式开启（不再依赖 `historyPacking`）；Pirten 想恢复打包可将 `preserveHistory` 设为 `false`。
+
+### Added
+
+- 新增 Pirten 通过率暂停保护：上游 HTTP 403 报「通过率过低…暂停 API 调用」时，在本地按凭据缓存该 403 响应 2 分钟，冷却内直接返回本地副本、不再打上游（防宿主重连反复触发）；原响应仍原样返回给 Magpie。
+- Pirten 的 `gpt-6.3-astra` 支持并保留 `ultra` 与 `persistent` 推理档位（`preserveUltra`），不再把 `ultra` 改写成 `max`；其他站点保持原规则。
+- 轮次解析补充「当前会话累计调用已达 N 次上限」「单个会话累计调用已达 N 次上限」及「N 次调用上限」数字提取，并明确不误判「账号每日累计调用已达 N 次上限」「每分钟 N 轮上限」和普通 429 限流。
+
+### Fixed
+
+- 修复 `test/browser-isolation.test.mjs` 在 Windows 上因默认 5s 超时失败的问题（显式测试超时 30s，并给 `taskkill` 加 `windowsHide`）。
+
+
 ## 0.15.0 (2026-12-25)
 
 ### Added

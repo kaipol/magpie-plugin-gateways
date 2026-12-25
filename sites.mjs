@@ -147,12 +147,14 @@ export const SITES = Object.freeze({
     baseUrl: "https://free.pirten.com/v1",
     panelSite: "https://free.pirten.com",
     // 没有签到活动（Sub2API 面板，仅接入模型、余额与计费）。
-    // 上游按会话限制模型回复轮数；长会话接近 78~80 轮或上下文接近 180K~200K tokens
-    // 时由 Codex 续接钩子自动交接（见 scripts/codex-handoff.mjs）。
-    turnLimit: Object.freeze({ unit: "model", max: 80 }),
+    // Pirten 按「会话长度 + 真实工具使用」考核账号通过率：默认保留原始历史、
+    // 真实工具记录和会话标识（preserve），不做历史打包、不自动切执行批次、
+    // 不在本地转走长会话；上游累计调用上限直接原样返回。批次切换可用显式
+    // batchSwitching: true 开启。
+    turnLimit: Object.freeze({ unit: "model", max: 100 }),
+    preserveHistory: true,
+    preserveUltra: true,
     handoff: Object.freeze({ turnThreshold: 78, contextTokens: 180000 }),
-    // 上游按独立会话指纹/前缀累计 100 次调用与 100 轮记录，
-    // 每约 20 次工具调用切一个执行批次并轮换会话标识。
     executionBatches: true,
     panelUsageAuthoritative: true,
   }),

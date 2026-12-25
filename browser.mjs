@@ -312,6 +312,7 @@ export async function openBrowserSession(
             spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
               stdio: "ignore",
               detached: false,
+              windowsHide: true,
             })
           } catch {}
         }

@@ -965,8 +965,8 @@ function batchSessionUuid(seed, tag, index) {
 
 // 把 Responses 请求体改写成网关能接受的形式。
 function normalizeResponsesBody(text, {
-  historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, forceXhigh = false,
-  aggressive = false, userInputOnly = false, repackQuantum, batch,
+  historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, preserveUltra = false,
+  forceXhigh = false, aggressive = false, userInputOnly = false, repackQuantum, batch,
 } = {}) {
   let body
   try {
@@ -989,7 +989,8 @@ function normalizeResponsesBody(text, {
     const effort = String(body.reasoning.effort ?? "").toLowerCase()
     let next = body.reasoning
     if (effort === "max" || effort === "ultra") {
-      const target = forceXhigh || !preserveMax ? "xhigh" : "max"
+      const keepUltra = effort === "ultra" && preserveUltra && !forceXhigh && preserveMax
+      const target = forceXhigh || !preserveMax ? "xhigh" : keepUltra ? "ultra" : "max"
       if (effort !== target) next = { ...next, effort: target }
     }
     // 明确要一次摘要（上游愿意转发时一定转发）
@@ -1051,9 +1052,12 @@ function rejectsMaxEffort(message) {
     /unsupported|not supported|invalid|unknown|unrecognized|unexpected|不支持|无效|未知/i.test(text)
 }
 
-function modelEntry(spec, id, toolCall = true) {
+function modelEntry(spec, id, toolCall = true, preserveUltra = false) {
+  const efforts = preserveUltra && spec.efforts?.includes("max") && !spec.efforts.includes("ultra")
+    ? [...spec.efforts.slice(0, spec.efforts.indexOf("max") + 1), "ultra", ...spec.efforts.slice(spec.efforts.indexOf("max") + 1)]
+    : spec.efforts
   const variants = {}
-  for (const effort of spec.efforts) variants[effort] = {}
+  for (const effort of efforts) variants[effort] = {}
   return {
     id,
     name: spec.name,
@@ -1704,6 +1708,14 @@ function bufferedReplyResponse(fetched, buffered) {
 const userTurnWindows = new Map()
 // 按会话记录被上游限流后强制推进到的执行批次，后续请求沿用同一批次标识。
 const sessionBatchFloors = new Map()
+// 上游因「通过率过低」暂停账号 API 调用（HTTP 403）时，宿主可能在重连时反复打上游。
+// 同一凭据在 2 分钟内本地复用该 403 响应，不打网络；暂停只能由上游解除。
+const PASS_RATE_COOLDOWN_MS = 2 * 60 * 1000
+const passRateCooldowns = new Map()
+function isPassRateSuspension(status, text) {
+  return Number(status) === 403 &&
+    /通过率过低.{0,15}暂停(?:API)?调用/.test(String(text ?? "").replace(/\s+/g, ""))
+}
 
 function userInputFingerprint(item) {
   return createHash("sha256").update(JSON.stringify(item)).digest("hex")
@@ -1773,7 +1785,12 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   const userAgent = resolveUserAgent(options?.userAgent)
   // Apifuli 只适配签到与常规供应商能力，不做轮次学习与历史封装。
   const conversationLimits = site.conversationLimits !== false
-  const historyPacking = conversationLimits && options?.historyPacking !== false
+  // preserveHistory（Pirten 默认开启）优先于 historyPacking/routeAwayLongSessions 的默认值：
+  // 避免 Magpie 把 package.json 里的 historyPacking:true 默认值传入后覆盖原会话保留策略。
+  const preserveHistory = site.preserveHistory === true
+    ? options?.preserveHistory !== false
+    : options?.preserveHistory === true
+  const historyPacking = conversationLimits && !preserveHistory && options?.historyPacking !== false
   // 默认保留 GPT 的 max；只有显式关闭或上游明确拒绝时才降级 xhigh。
   const preserveMax = options?.preserveMax !== false
   // ChatflowsAI 的 200 中断只有在本插件零输出时才允许 magpie 换成员。
@@ -1784,8 +1801,9 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   const modelTurnLimits = site.turnLimit?.modelActions !== false
   // 站点已知的模型轮数上限：打包时用它兜底，并留 5 轮余量。
   // 可用 presetTurnLimits=false 关掉，只依赖上游反馈动态学习。
-  const batchSwitching = historyPacking && options?.batchSwitching !== false &&
-    (site.executionBatches === true || options?.batchSwitching === true)
+  // 批次切换默认关闭（含 Pirten）：它用任务摘要替换原始用户/工具结构并轮换会话标识，
+  // 会影响需要同一会话连续完成轮数的任务及上游按通过率做的考核。显式 batchSwitching:true 才开启。
+  const batchSwitching = options?.batchSwitching === true
   const presetTurnLimits = options?.presetTurnLimits !== false
   const presetModelTurns = presetTurnLimits && site.turnLimit?.unit === "model" && isTurnLimit(site.turnLimit.max)
     ? site.turnLimit.max : undefined
@@ -1794,7 +1812,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   // 不再把长历史发给限轮数上游触发 session_turn_limit_exceeded。
   // 关闭对话限制的站点（conversationLimits:false）不受此拦截影响。
   const turnLimitedSite = conversationLimits
-  const routeAwayLongSessions = options?.routeAwayLongSessions !== false
+  const routeAwayLongSessions = !preserveHistory && options?.routeAwayLongSessions !== false
   // 归档边界按 repackQuantum 对齐（默认 15，实际上限为预算的 1/4）。
   const repackQuantum = Number.isSafeInteger(options?.repackQuantum) && options.repackQuantum > 0
     ? Math.min(options.repackQuantum, 60)
@@ -1837,7 +1855,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         name: site.name,
         npm: "@ai-sdk/openai", // OpenAI Responses
         api: baseUrl,
-        models: Object.fromEntries(Object.entries(MODELS).map(([id, spec]) => [id, modelEntry(spec, id)])),
+        models: Object.fromEntries(Object.entries(MODELS).map(([id, spec]) => [id, modelEntry(spec, id, true, site.preserveUltra)])),
       }
     },
 
@@ -2547,6 +2565,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             let batchSeed = ""
             let batchRef = ""
             let batchRetried = 0
+            let localSuspension = null
+            const suspensionCacheKey = `${baseUrl}|${key}`
             const applyBatchHeaders = (index) => {
               if (!batchEnabled || index < 1 || claudeRequest || !credentialAllowed) return
               headers.set("session-id", batchSessionUuid(batchSeed, "session-id", index))
@@ -2577,14 +2597,16 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 ? learnedModelTurns : undefined
               const maxModelTurns = learnedBudget !== undefined ? learnedBudget : presetBudget
               return {
-                historyPacking, maxTurns, maxModelTurns, preserveMax, repackQuantum,
+                historyPacking, maxTurns, maxModelTurns, preserveMax, preserveUltra: site.preserveUltra === true, repackQuantum,
                 userInputOnly: userTurnLimit?.includeToolResults === false,
               }
             }
             if (body != null && !multipart) {
               const sourceBody = body
               const text = typeof sourceBody === "string" ? sourceBody : new TextDecoder().decode(sourceBody)
-              let normalized = normalizeResponsesBody(text, { historyPacking: false, preserveMax })
+              let normalized = normalizeResponsesBody(text, {
+                historyPacking: false, preserveMax, preserveUltra: site.preserveUltra === true,
+              })
 
               const marked = modelInBody(text)
               if (marked) normalized = stripModelMark(normalized, marked.raw)
@@ -2786,7 +2808,31 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               let fetched
               try {
                 if (canRecover) recoverySignal?.throwIfAborted()
+                if (credentialAllowed && isResponsesPost(input, init, baseUrl) && !claudeRequest) {
+                  const activeLocal = localSuspension?.until > Date.now() ? localSuspension : null
+                  const activeShared = passRateCooldowns.get(suspensionCacheKey)
+                  const active = activeLocal ?? (activeShared?.until > Date.now() ? activeShared : null)
+                  if (!activeLocal && localSuspension) localSuspension = null
+                  if (!activeShared && active) passRateCooldowns.set(suspensionCacheKey, active)
+                  if (active) {
+                    return new Response(active.bodyText, { status: 403, headers: active.headers })
+                  }
+                }
                 fetched = await fetch(input, { ...init, headers, body, redirect })
+                if (credentialAllowed && isResponsesPost(input, init, baseUrl) && fetched.status === 403) {
+                  const snapshotText = await fetched.clone().text()
+                  if (isPassRateSuspension(fetched.status, snapshotText)) {
+                    const entry = {
+                      bodyText: snapshotText,
+                      headers: new Headers(fetched.headers),
+                      until: Date.now() + PASS_RATE_COOLDOWN_MS,
+                    }
+                    entry.headers.delete("content-length")
+                    entry.headers.delete("content-encoding")
+                    localSuspension = entry
+                    passRateCooldowns.set(suspensionCacheKey, entry)
+                  }
+                }
               } catch (error) {
                 const failure = transportFailure(error)
                 if (await recover(failure)) continue
@@ -2936,6 +2982,9 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               }
               if (scope && feedback !== undefined) {
                 await rememberFeedback(feedback)
+                // 上游按会话累计 API 调用次数封顶（429/400）时不做历史重排重试，
+                // 原样交回客户端（保持原会话记录与请求结构；Magpie 仍可据此切换路由组）。
+                if (feedback.metric === "call" && !batchEnabled) return res
                 const batchLimitMessage = /本会话累计调用已达\s*\d+\s*次上限|当前会话已达\s*\d+\s*轮上限/i.test(errorText)
                 // 上游按旧会话前缀/调用次数计数时，重新切一个执行批次（新任务摘要 +
                 // 最近成对工具、轮换 prompt_cache_key 与 session/thread 头）再试一次。
@@ -3104,7 +3153,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     (groupUsable(g, balances) ? "" : "（余额不足）")
                   const entry = wireEntry(
                     spec
-                      ? modelEntry(spec, id)
+                      ? modelEntry(spec, id, true, site.preserveUltra)
                       : {
                           id,
                           name: row.display_name ?? id,
@@ -3176,7 +3225,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             : modelDisplayName(id, row.display_name)
           const entry = wireEntry(
             spec
-              ? modelEntry(spec, id)
+              ? modelEntry(spec, id, true, site.preserveUltra)
               : {
                   id,
                   name: row.display_name ?? id,
