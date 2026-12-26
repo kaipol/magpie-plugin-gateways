@@ -153,7 +153,13 @@ export const SITES = Object.freeze({
     // batchSwitching: true 开启。
     turnLimit: Object.freeze({ unit: "model", max: 100 }),
     preserveHistory: true,
-    preserveUltra: true,
+    // 上游上下文窗口声明按官网单会话 250K 输入上限收敛（避免客户端按 1.05M 用到爆）。
+    contextLimit: Object.freeze({ context: 250000, input: 250000, output: 128000 }),
+    // 不列 ultra：Codex 的 ultra 会派生子代理，与 Pirten 禁子代理规则冲突；请求里的 ultra 也降为 max。
+    dropUltra: true,
+    // 压缩请求默认由网关中间件改道到 options.compactModel（默认 qingxiang/gpt-6.1-sol），
+    // 若仍直达 Pirten loader（中间件未运行等）则本地拦截，不把压缩请求发给上游。
+    compactGuard: true,
     handoff: Object.freeze({ turnThreshold: 78, contextTokens: 180000 }),
     executionBatches: true,
     panelUsageAuthoritative: true,

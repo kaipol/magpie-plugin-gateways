@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.17.0 (2026-12-26)
+
+### Added
+
+- **Pirten 压缩请求改道（`compactModel`，默认 `qingxiang/gpt-6.1-sol`）**：通过 `magpie.middleware` 注册网关中间件（`pirten-compact.middleware.mjs`），在选供应商前把发往 Pirten 的压缩请求改写 `model` 改道到 `compactModel`（`provider/model`），由 Magpie 用备用供应商账号执行。支持通过插件选项修改备用模型；非法或指回 `pirten/` 的 `compactModel` 在本地 409 拒绝；设为 `"passthrough"` 可显式放行。严格区分新的压缩请求与历史回放中的旧 `type: "compaction"` 结果项，避免压缩后的普通对话被误改道。
+- **loader 兜底拦截与检查点展开**：绕过中间件直达 Pirten loader 的压缩请求默认本地返回 400 `pirten_compaction_blocked`（不发上游）；压缩完成后的普通对话里若含 `type: "compaction"` 检查点项，自动展开为纯文本用户消息发给 Pirten。
+- **Codex 交接钩子支持直连 Pirten**：新增 `--direct-pirten` 参数与选项 `codexHandoffDirectPirten`（默认关闭）；开启后允许模型为 `gpt-6.3-astra` 且 `session_meta.model_provider` 非 `magpie`（如直连 `free.pirten.com` 的 `OpenAI` provider）的会话触发 78 轮 / 180K tokens 交接，并按原 `modelProvider` 创建新线程。新增 `examples/codex-handoff-pirten-direct.hooks.json` 示例。
+
+### Changed
+
+- **Pirten 模型上下文声明改为官方 250K 上限**：`limit` 设为 `{ context: 250000, input: 250000, output: 128000 }`（config 与 models 钩子均生效），不再沿用 1,050,000 通用窗口。
+- **Pirten 不再提供 `ultra` 档位并过滤子代理工具**：`variants` 去掉 `ultra`（保留 `max` 与 `persistent`），请求中的 `reasoning.effort: "ultra"` 降为 `max`（`dropUltra`），并从 `tools` 中移除常见多代理/子代理工具定义，避免 Codex `ultra` 派生子代理触发 Pirten 禁子代理规则。
+- `preserveHistory` 与 `compactModel` 加入 `package.json.magpie.options` 编辑器默认值。
+
+
 ## 0.16.0 (2026-12-26)
 
 ### Changed

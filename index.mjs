@@ -36,6 +36,7 @@ import {
 } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { bufferStreamResponse, inspectStreamTurnLimit } from "./stream-limits.mjs"
+import { expandPirtenCompactionItems, isPirtenCompactRequest } from "./pirten-compact.mjs"
 import {
   hasResponseOutput, isClientRejection, isNonInteractiveClientRejection, isResponsesPost,
   rejectsToolCalls, recoveryFailure, recoveryKind, recoveryPlan, recoveryRequestAllowed, recoveryTransportFailure,
@@ -965,7 +966,7 @@ function batchSessionUuid(seed, tag, index) {
 
 // 把 Responses 请求体改写成网关能接受的形式。
 function normalizeResponsesBody(text, {
-  historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, preserveUltra = false,
+  historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, dropUltra = false, expandCompaction = false,
   forceXhigh = false, aggressive = false, userInputOnly = false, repackQuantum, batch,
 } = {}) {
   let body
@@ -989,8 +990,7 @@ function normalizeResponsesBody(text, {
     const effort = String(body.reasoning.effort ?? "").toLowerCase()
     let next = body.reasoning
     if (effort === "max" || effort === "ultra") {
-      const keepUltra = effort === "ultra" && preserveUltra && !forceXhigh && preserveMax
-      const target = forceXhigh || !preserveMax ? "xhigh" : keepUltra ? "ultra" : "max"
+      const target = forceXhigh || !preserveMax ? "xhigh" : "max"
       if (effort !== target) next = { ...next, effort: target }
     }
     // 明确要一次摘要（上游愿意转发时一定转发）
@@ -1025,6 +1025,16 @@ function normalizeResponsesBody(text, {
   // 执行批次：上游按 instructions / 首条用户消息 / prompt_cache_key 关联旧轨迹。
   // 批次切换时把 input 换成带批次编号的新任务摘要 + 最近成对的原生工具记录，
   // 并确定性轮换 prompt_cache_key；请求头由 loader 按同一批次轮换。
+  if (expandCompaction && Array.isArray(body.input)) {
+    body.input = expandPirtenCompactionItems(body.input)
+  }
+  if (dropUltra && Array.isArray(body.tools)) {
+    // 去掉工具列表中的多代理/子代理工具，避免派生子代理触发 Pirten 禁子代理规则。
+    body.tools = body.tools.filter(tool => {
+      const name = String(tool?.name ?? tool?.type ?? "").toLowerCase()
+      return !/(?:multi_agent|spawn_agent|spawn_subagent|delegate_task|task_agent)/.test(name)
+    })
+  }
   const batched = Boolean(batch && Number.isSafeInteger(batch.index) && batch.index >= 1)
   if (batched) {
     if (Array.isArray(body.input) || typeof body.input === "string") {
@@ -1052,10 +1062,8 @@ function rejectsMaxEffort(message) {
     /unsupported|not supported|invalid|unknown|unrecognized|unexpected|不支持|无效|未知/i.test(text)
 }
 
-function modelEntry(spec, id, toolCall = true, preserveUltra = false) {
-  const efforts = preserveUltra && spec.efforts?.includes("max") && !spec.efforts.includes("ultra")
-    ? [...spec.efforts.slice(0, spec.efforts.indexOf("max") + 1), "ultra", ...spec.efforts.slice(spec.efforts.indexOf("max") + 1)]
-    : spec.efforts
+function modelEntry(spec, id, toolCall = true, dropUltra = false) {
+  const efforts = dropUltra ? spec.efforts.filter(e => e !== "ultra") : spec.efforts
   const variants = {}
   for (const effort of efforts) variants[effort] = {}
   return {
@@ -1071,6 +1079,26 @@ function modelEntry(spec, id, toolCall = true, preserveUltra = false) {
 }
 
 // Magpie 从 config 重建模型时会漏掉 serviceTiers。保留原列表引用，供宿主识别回退。
+// 应用站点级别的模型档位与窗口限制（如 Pirten 的 250K 窗口与去除 ultra）。
+function siteModelBaseEntry(site, spec, id, row, fallbackLimit) {
+  const entry = spec
+    ? modelEntry(spec, id, true, site.dropUltra)
+    : {
+        id,
+        name: row?.display_name ?? id,
+        limit: fallbackLimit(),
+        reasoning: false,
+        tool_call: true,
+        modalities: { input: ["text"] },
+      }
+  if (site.contextLimit) {
+    entry.limit = spec
+      ? { ...entry.limit, ...site.contextLimit }
+      : { ...entry.limit, context: Math.min(Number(entry.limit?.context) || site.contextLimit.context, site.contextLimit.context) }
+  }
+  return entry
+}
+
 function fallbackModels(models) {
   for (const [id, model] of Object.entries(models ?? {})) {
     const tiers = MODELS[id]?.serviceTiers
@@ -1855,7 +1883,11 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         name: site.name,
         npm: "@ai-sdk/openai", // OpenAI Responses
         api: baseUrl,
-        models: Object.fromEntries(Object.entries(MODELS).map(([id, spec]) => [id, modelEntry(spec, id, true, site.preserveUltra)])),
+        models: Object.fromEntries(Object.entries(MODELS).map(([id, spec]) => {
+          const entry = modelEntry(spec, id, true, site.dropUltra)
+          if (site.contextLimit) entry.limit = { ...entry.limit, ...site.contextLimit }
+          return [id, entry]
+        })),
       }
     },
 
@@ -2597,7 +2629,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 ? learnedModelTurns : undefined
               const maxModelTurns = learnedBudget !== undefined ? learnedBudget : presetBudget
               return {
-                historyPacking, maxTurns, maxModelTurns, preserveMax, preserveUltra: site.preserveUltra === true, repackQuantum,
+                historyPacking, maxTurns, maxModelTurns, preserveMax, dropUltra: site.dropUltra === true,
+                expandCompaction: site.compactGuard === true, repackQuantum,
                 userInputOnly: userTurnLimit?.includeToolResults === false,
               }
             }
@@ -2605,7 +2638,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               const sourceBody = body
               const text = typeof sourceBody === "string" ? sourceBody : new TextDecoder().decode(sourceBody)
               let normalized = normalizeResponsesBody(text, {
-                historyPacking: false, preserveMax, preserveUltra: site.preserveUltra === true,
+                historyPacking: false, preserveMax, dropUltra: site.dropUltra === true,
+                expandCompaction: site.compactGuard === true,
               })
 
               const marked = modelInBody(text)
@@ -2696,6 +2730,23 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 } catch {
                   batchEnabled = false
                 }
+              }
+              // 双保险：网关中间件已在选供应商前把压缩请求改道到 compactModel；
+              // 若压缩请求仍直达 Pirten，则本地拦截，不把压缩请求发给上游。
+              if (site.compactGuard && options?.compactModel !== "passthrough") {
+                try {
+                  const parsedRaw = JSON.parse(originalText)
+                  const reqPath = new URL(input?.url ?? String(input), baseUrl).pathname
+                  if (isPirtenCompactRequest(parsedRaw, headers, reqPath)) {
+                    return Response.json({
+                      error: {
+                        type: "invalid_request_error",
+                        code: "pirten_compaction_blocked",
+                        message: "Pirten 不支持上下文压缩：压缩摘要请求应由 compactModel 备用模型执行（请在插件选项中配置已登录的不限轮数模型），或直接新开会话继续。",
+                      },
+                    }, { status: 400 })
+                  }
+                } catch {}
               }
               await serializeRequest()
               replayable = true
@@ -3152,16 +3203,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     (rateSeen.get(label) > 1 && g.name ? `（${g.name}）` : "") +
                     (groupUsable(g, balances) ? "" : "（余额不足）")
                   const entry = wireEntry(
-                    spec
-                      ? modelEntry(spec, id, true, site.preserveUltra)
-                      : {
-                          id,
-                          name: row.display_name ?? id,
-                          limit: liveModelLimit(row),
-                          reasoning: false,
-                          tool_call: true,
-                          modalities: { input: ["text"] },
-                        },
+                    siteModelBaseEntry(site, spec, id, row, () => liveModelLimit(row)),
                     { apiId: entryId, name, rate: g.rate, baseUrl, reasoning: spec !== undefined },
                   )
                   out[entryId] = entry
@@ -3224,16 +3266,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             ? `${modelDisplayName(id, row.display_name)} · ${label}`
             : modelDisplayName(id, row.display_name)
           const entry = wireEntry(
-            spec
-              ? modelEntry(spec, id, true, site.preserveUltra)
-              : {
-                  id,
-                  name: row.display_name ?? id,
-                  limit: liveModelLimit(row),
-                  reasoning: false,
-                  tool_call: true,
-                  modalities: { input: ["text"] },
-                },
+            siteModelBaseEntry(site, spec, id, row, () => liveModelLimit(row)),
             { apiId: id, name, rate: group?.rate, baseUrl, reasoning: spec !== undefined },
           )
           out[id] = entry

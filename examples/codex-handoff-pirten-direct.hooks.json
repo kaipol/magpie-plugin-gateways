@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"D:/Projects/magpie-plugin-gateways/scripts/codex-handoff.mjs\" auto --all-projects --direct-pirten",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

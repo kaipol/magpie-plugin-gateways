@@ -184,14 +184,25 @@ export async function readMagpieOptions(configFile, pluginDirectory) {
 
 const ROUTED_MODEL = new RegExp(`^(${Object.values(SITES).map(site => site.id).join("|")})\\/(.+)$`)
 
-export async function readHandoffTurnLimit(model, directory, baseUrl = SITES.xingchi.baseUrl) {
+const DIRECT_PIRTEN_MODELS = new Set(["gpt-6.3-astra"])
+
+function matchHandoffRoute(model, allowDirectPirten = false) {
   const routed = typeof model === "string" ? model.match(ROUTED_MODEL) : null
+  if (routed) return { provider: routed[1], modelName: routed[2], direct: false }
+  if (allowDirectPirten && typeof model === "string" && DIRECT_PIRTEN_MODELS.has(model)) {
+    return { provider: "pirten", modelName: model, direct: true }
+  }
+  return null
+}
+
+export async function readHandoffTurnLimit(model, directory, baseUrl = SITES.xingchi.baseUrl, { allowDirectPirten = false } = {}) {
+  const routed = matchHandoffRoute(model, allowDirectPirten)
   if (!routed) return undefined
-  const provider = routed[1]
+  const provider = routed.provider
   let accounts
   try { accounts = JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8")) } catch { return undefined }
-  const marked = routed[2].match(/^(.*)-g(\d+)$/)
-  const apiModel = marked?.[1] ?? routed[2]
+  const marked = routed.modelName.match(/^(.*)-g(\d+)$/)
+  const apiModel = marked?.[1] ?? routed.modelName
   const cache = createTurnLimitCache(directory)
   const limits = []
   for (const [id, account] of Object.entries(accounts ?? {})) {
@@ -211,34 +222,36 @@ export async function readHandoffTurnLimit(model, directory, baseUrl = SITES.xin
   return limits.length ? Math.min(...limits) : undefined
 }
 
-export async function readHandoffPolicy(model, directory, baseUrl = SITES.xingchi.baseUrl, settings = {}) {
-  const routed = typeof model === "string" ? model.match(ROUTED_MODEL) : null
+export async function readHandoffPolicy(model, directory, baseUrl = SITES.xingchi.baseUrl, settings = {}, { allowDirectPirten = false } = {}) {
+  const routed = matchHandoffRoute(model, allowDirectPirten)
   if (!routed) return undefined
   let site
-  try { site = resolveSite(routed[1]) } catch {}
+  try { site = resolveSite(routed.provider) } catch {}
   const handoff = site?.handoff ?? {}
-  const observed = await readHandoffTurnLimit(model, directory, baseUrl)
+  const observed = routed.direct ? undefined : await readHandoffTurnLimit(model, directory, baseUrl, { allowDirectPirten })
   const preset = settings?.presetTurnLimits !== false && isTurnLimit(site?.turnLimit?.max) ? site.turnLimit.max : undefined
   const limit = observed ?? (site?.handoff ? preset : undefined)
   const turnThreshold = isTurnLimit(handoff.turnThreshold) ? handoff.turnThreshold
     : (isTurnLimit(limit) && limit >= 2 ? Math.max(2, limit - 5) : undefined)
   const contextTokens = Number.isSafeInteger(handoff.contextTokens) && handoff.contextTokens > 0
     ? handoff.contextTokens : undefined
-  return { limit, turnThreshold, contextTokens }
+  return { limit, turnThreshold, contextTokens, direct: routed.direct }
 }
 
 export async function runHandoff(event, { mode, project, stateDir, connect = appServer, openThread,
+  allowDirectPirten = false,
   getTurnLimit = async () => undefined, getPolicy = async () => undefined }) {
   if (mode === "off" || event?.hook_event_name !== "Stop" || event.stop_hook_active ||
-      !ID.test(event.session_id ?? "") || typeof event.model !== "string" || !ROUTED_MODEL.test(event.model) ||
+      !ID.test(event.session_id ?? "") || typeof event.model !== "string" || !matchHandoffRoute(event.model, allowDirectPirten) ||
       typeof event.cwd !== "string" || !isAbsolute(event.cwd) || typeof event.transcript_path !== "string" ||
       !isAbsolute(event.transcript_path)) return {}
   const cwd = await realpath(event.cwd)
   if (project !== "--all-projects" && cwd !== await realpath(project)) return {}
   const lines = createInterface({ input: createReadStream(event.transcript_path), crlfDelay: Infinity })
   const history = await readHandoffTranscript(lines, event.session_id)
-  if (history.provider !== "magpie") return {}
   const policy = await getPolicy(event.model)
+  const directPirten = allowDirectPirten && Boolean(policy?.direct)
+  if (history.provider !== "magpie" && !(directPirten && history.provider)) return {}
   const limit = isTurnLimit(policy?.limit) ? policy.limit : await getTurnLimit(event.model)
   // The handoff's own first round must not immediately trigger another handoff.
   const threshold = isTurnLimit(policy?.turnThreshold) ? policy.turnThreshold
@@ -334,8 +347,8 @@ async function main() {
     if (mode === "off") return console.log("{}")
     if (!["preview", "auto", "magpie"].includes(mode) || !project ||
         (project !== "--all-projects" && !isAbsolute(project)) ||
-        options.some(option => option !== "--no-open")) {
-      throw new Error("参数应为 off，或 magpie/preview/auto 加 --all-projects 或项目绝对路径，可追加 --no-open")
+        options.some(option => !["--no-open", "--direct-pirten"].includes(option))) {
+      throw new Error("参数应为 off，或 magpie/preview/auto 加 --all-projects 或项目绝对路径，可追加 --no-open、--direct-pirten")
     }
     let openThread = options.includes("--no-open") ? undefined : openDesktopThread
     const configFile = process.env.XINGCHI_MAGPIE_PLUGINS_FILE || join(homedir(), ".config", "magpie", "plugins.json")
@@ -358,9 +371,10 @@ async function main() {
     }
     const event = JSON.parse(Buffer.concat(chunks).toString("utf8"))
     const stateDir = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "xingchi-handoff")
-    console.log(JSON.stringify(await runHandoff(event, { mode, project, stateDir, openThread,
-      getTurnLimit: model => readHandoffTurnLimit(model, dirname(configFile), settings.baseUrl),
-      getPolicy: model => readHandoffPolicy(model, dirname(configFile), settings.baseUrl, settings),
+    const allowDirectPirten = options.includes("--direct-pirten") || settings.codexHandoffDirectPirten === true
+    console.log(JSON.stringify(await runHandoff(event, { mode, project, stateDir, openThread, allowDirectPirten,
+      getTurnLimit: model => readHandoffTurnLimit(model, dirname(configFile), settings.baseUrl, { allowDirectPirten }),
+      getPolicy: model => readHandoffPolicy(model, dirname(configFile), settings.baseUrl, settings, { allowDirectPirten }),
     })))
   } catch (error) {
     console.log(JSON.stringify({ systemMessage: `网关自动续接未运行：${error.code || "请检查钩子输入和项目路径"}。` }))

@@ -3,6 +3,7 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative } from "node:path"
 import { PirtenPlugin, XingchiPlugin } from "../index.mjs"
+import { onRequest as compactOnRequest } from "../pirten-compact.middleware.mjs"
 import { SITES } from "../sites.mjs"
 import { parseTurnFeedback } from "../turn-limits.mjs"
 import { readHandoffPolicy, readHandoffTranscript, runHandoff } from "../scripts/codex-handoff.mjs"
@@ -84,15 +85,18 @@ test("Pirten 是独立供应商，无签到，默认保留原会话并配置 100
   expect(site.autoCheckin).not.toBe(true)
   expect(site.turnLimit).toEqual({ unit: "model", max: 100 })
   expect(site.preserveHistory).toBe(true)
-  expect(site.preserveUltra).toBe(true)
+  expect(site.dropUltra).toBe(true)
+  expect(site.contextLimit).toEqual({ context: 250000, input: 250000, output: 128000 })
   expect(site.handoff).toEqual({ turnThreshold: 78, contextTokens: 180000 })
 
   const plugin = await PirtenPlugin({}, {})
   const cfg = {}
   await plugin.config(cfg)
   expect(Object.keys(cfg.provider)).toEqual(["pirten"])
-  expect(cfg.provider.pirten.models[model].variants.ultra).toEqual({})
+  expect(cfg.provider.pirten.models[model].variants.ultra).toBeUndefined()
+  expect(cfg.provider.pirten.models[model].variants.max).toEqual({})
   expect(cfg.provider.pirten.models[model].variants.persistent).toEqual({})
+  expect(cfg.provider.pirten.models[model].limit).toEqual({ context: 250000, input: 250000, output: 128000 })
   const labels = plugin.auth.methods.map(item => item.label)
   expect(labels.length).toBe(3)
   expect(labels.some(label => label.includes("自动签到"))).toBe(false)
@@ -244,18 +248,31 @@ test("通过率过低 403 暂停在 2 分钟冷却内本地复用响应，不再
   })
 })
 
-test("Pirten 保留 ultra 与 persistent 推理档位，星驰仍按原规则把 ultra 归一成 max", async () => {
+test("Pirten 不列 ultra 且把 ultra 降为 max、去掉子代理工具；保留 max 与 persistent", async () => {
   await withDirectory(async directory => {
     const bodies = []
     const original = globalThis.fetch
     globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model }] })
       bodies.push(parseBody(init))
       return Response.json({ output: [] })
     }
     try {
-      const pirten = await loader(directory)
-      for (const effort of ["ultra", "persistent"]) {
-        expect((await send(pirten, toolConversation(2), {}, { reasoning: { effort } })).status).toBe(200)
+      const plugin = await PirtenPlugin({ directory }, { toolProbe: false })
+      const client = await plugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-efforts" }))
+      const models = await plugin.provider.models({ models: {} }, { auth: { type: "api", key: "sk-pirten-efforts" } })
+      expect(models[model].limit.context).toBe(250000)
+      expect(models[model].limit.input).toBe(250000)
+      expect(models[model].variants.ultra).toBeUndefined()
+      for (const effort of ["ultra", "max", "persistent"]) {
+        expect((await send(client, toolConversation(2), {}, {
+          reasoning: { effort },
+          tools: [
+            { type: "function", name: "read_file", parameters: { type: "object" } },
+            { type: "function", name: "multi_agent_spawn", parameters: { type: "object" } },
+            { type: "function", name: "spawn_subagent", parameters: { type: "object" } },
+          ],
+        })).status).toBe(200)
       }
       const xingchi = await loader(directory, {}, XingchiPlugin)
       expect((await xingchi.fetch("https://api.xingchiapi.com/v1/responses", {
@@ -266,9 +283,13 @@ test("Pirten 保留 ultra 与 persistent 推理档位，星驰仍按原规则把
     } finally {
       globalThis.fetch = original
     }
-    expect(bodies[0].reasoning.effort).toBe("ultra")
-    expect(bodies[1].reasoning.effort).toBe("persistent")
-    expect(bodies[2].reasoning.effort).toBe("max")
+    expect(bodies[0].reasoning.effort).toBe("max")
+    expect(bodies[1].reasoning.effort).toBe("max")
+    expect(bodies[2].reasoning.effort).toBe("persistent")
+    for (const b of bodies.slice(0, 3)) {
+      expect(b.tools.map(t => t.name)).toEqual(["read_file"])
+    }
+    expect(bodies[3].reasoning.effort).toBe("max")
   })
 })
 
@@ -320,7 +341,7 @@ test("Codex 转录读取 token_count，Pirten 78 轮或 180K tokens 可触发交
 
   await withDirectory(async directory => {
     const policy = await readHandoffPolicy(`pirten/${model}`, directory)
-    expect(policy).toEqual({ limit: 100, turnThreshold: 78, contextTokens: 180000 })
+    expect(policy).toEqual({ limit: 100, turnThreshold: 78, contextTokens: 180000, direct: false })
   })
 })
 
@@ -366,5 +387,147 @@ test("上下文达到 180K 时即使轮次较少也触发自动交接", async ()
     await runHandoff(event, options)
     expect(started).toContain("thread/start")
     expect(started).toContain("turn/start")
+  })
+})
+
+const COMPACT_TEXT = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work."
+
+test("网关中间件把发往 Pirten 的压缩请求改道到 compactModel，普通对话与其他供应商不受影响", () => {
+  const triggerBody = { model: "pirten/gpt-6.3-astra", input: [{ type: "compaction_trigger" }] }
+  expect(compactOnRequest({ ...triggerBody, input: [...triggerBody.input] }, { model: "pirten/gpt-6.3-astra" })).toMatchObject({
+    model: "qingxiang/gpt-6.1-sol",
+  })
+
+  // 自定义备用模型（经 Magpie 路由，用备用供应商自己的账号）
+  const customBody = { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: COMPACT_TEXT }] }
+  expect(compactOnRequest({ ...customBody, input: [...customBody.input] }, {
+    model: "pirten/gpt-6.3-astra", options: { compactModel: "apifuli/gpt-6.1-sol" },
+  })).toMatchObject({ model: "apifuli/gpt-6.1-sol" })
+
+  // request_kind 元数据压缩请求也识别
+  const metaBody = { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "summarize" }],
+    client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) } }
+  expect(compactOnRequest({ ...metaBody, input: [...metaBody.input], client_metadata: { ...metaBody.client_metadata } },
+    { model: "pirten/gpt-6.3-astra" })).toMatchObject({ model: "qingxiang/gpt-6.1-sol" })
+
+  // 其他供应商不改道
+  expect(compactOnRequest({ model: "xingchi/gpt-6.1-sol", input: [{ type: "compaction_trigger" }] }, { model: "xingchi/gpt-6.1-sol" })).toBeUndefined()
+
+  // 压缩完成后的普通对话里带着历史 compaction 项：绝不能误判成压缩请求而改道！
+  const followup = { model: "pirten/gpt-6.3-astra", input: [
+    { role: "user", content: "原始任务" },
+    { type: "compaction", encrypted_content: "magpie1:SGVsbG8" },
+    { role: "user", content: "请继续下一步" },
+  ] }
+  expect(compactOnRequest({ ...followup, input: [...followup.input] }, { model: "pirten/gpt-6.3-astra" })).toBeUndefined()
+
+  // 非法 compactModel（空串或指回 pirten 自己）→ ctx.reject(409)，绝不打 Pirten
+  for (const bad of ["", "pirten/gpt-6.3-astra"]) {
+    const rejects = []
+    const ctx = { model: "pirten/gpt-6.3-astra", options: { compactModel: bad }, reject: (status, message) => { rejects.push([status, message]); return {} } }
+    compactOnRequest({ model: "pirten/gpt-6.3-astra", input: [{ type: "compaction_trigger" }] }, ctx)
+    expect(rejects).toHaveLength(1)
+    expect(rejects[0][0]).toBe(409)
+    expect(rejects[0][1]).toContain("Pirten 不支持上下文压缩")
+  }
+
+  // passthrough 显式允许时中间件不干预
+  expect(compactOnRequest({ ...triggerBody }, { model: "pirten/gpt-6.3-astra", options: { compactModel: "passthrough" } })).toBeUndefined()
+})
+
+test("直达 Pirten loader 的压缩请求被本地拦截，不向 Pirten 发出网络请求", async () => {
+  await withDirectory(async directory => {
+    let calls = 0
+    const original = globalThis.fetch
+    globalThis.fetch = async () => { calls++; return Response.json({ output: [] }) }
+    try {
+      const client = await loader(directory)
+      const res = await send(client, [{ role: "user", content: "历史" }, { type: "compaction_trigger" }])
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.code).toBe("pirten_compaction_blocked")
+      expect(calls).toBe(0)
+
+      // 后续普通轮次携带历史 compaction 项时正常发送，且历史检查点被展开为纯文本
+      const text = "早期完成了登录模块"
+      const b64 = Buffer.from(text, "utf8").toString("base64url")
+      const followup = await send(client, [
+        { role: "user", content: "原始任务" },
+        { type: "compaction", id: "cmp_1", encrypted_content: `magpie1:${b64}` },
+        { role: "user", content: "请继续实现退出功能" },
+      ])
+      expect(followup.status).toBe(200)
+      expect(calls).toBe(1)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+})
+
+test("loader 将历史 compaction 检查点展开为文本且不残留未知 compaction 类型", async () => {
+  await withDirectory(async directory => {
+    const sent = []
+    const original = globalThis.fetch
+    globalThis.fetch = async (url, init) => { sent.push(parseBody(init)); return Response.json({ output: [] }) }
+    try {
+      const client = await loader(directory)
+      const text = "早期完成了登录模块与单测"
+      const b64 = Buffer.from(text, "utf8").toString("base64url")
+      await send(client, [
+        { role: "user", content: "原始任务" },
+        { type: "compaction", id: "cmp_1", encrypted_content: `magpie1:${b64}` },
+        { role: "user", content: "请继续实现退出功能" },
+      ])
+    } finally {
+      globalThis.fetch = original
+    }
+    expect(sent).toHaveLength(1)
+    expect(sent[0].input.some(item => item?.type === "compaction")).toBe(false)
+    const texts = sent[0].input.filter(i => i.role === "user").map(i => JSON.stringify(i.content)).join("\n")
+    expect(texts).toContain("早期完成了登录模块与单测")
+    expect(texts).toContain("请继续实现退出功能")
+  })
+})
+
+test("显式 --direct-pirten 支持非 Magpie 直连供应商（如 OpenAI provider 直连 free.pirten.com），默认仍拒绝", async () => {
+  await withDirectory(async directory => {
+    const barePolicy = await readHandoffPolicy(model, directory, undefined, {}, { allowDirectPirten: true })
+    expect(barePolicy).toEqual({ limit: 100, turnThreshold: 78, contextTokens: 180000, direct: true })
+    expect(await readHandoffPolicy(model, directory, undefined, {}, { allowDirectPirten: false })).toBeUndefined()
+
+    const sessionId = "00000000-0000-4000-8000-000000000011"
+    const transcriptPath = join(directory, "direct-rollout.jsonl")
+    const lines = [
+      JSON.stringify({ type: "session_meta", payload: { id: sessionId, model_provider: "OpenAI" } }),
+    ]
+    for (let turn = 1; turn <= 78; turn++) {
+      lines.push(JSON.stringify({ type: "event_msg", payload: { type: "item_completed", thread_id: sessionId,
+        turn_id: `turn-${turn}`, item: { type: "UserMessage", content: [{ type: "text", text: `请求 ${turn}` }] } } }))
+    }
+    await writeFile(transcriptPath, lines.join("\n"))
+    const event = { hook_event_name: "Stop", cwd: directory, transcript_path: transcriptPath,
+      session_id: sessionId, model }
+
+    // 未开 allowDirectPirten 时非 Magpie 会话直接忽略
+    expect(await runHandoff(event, { mode: "auto", project: directory, stateDir: join(directory, "s1"),
+      connect: () => { throw new Error("不应连接") }, getPolicy: async () => barePolicy })).toEqual({})
+
+    const started = []
+    const connect = () => ({
+      async call(method, params) {
+        started.push([method, params])
+        if (method === "thread/start") return { model, modelProvider: "OpenAI",
+          thread: { id: "00000000-0000-4000-8000-000000000012", createdAt: 1 } }
+        if (method === "turn/start") return { turn: { id: "handoff-turn" } }
+      },
+      notify() {},
+      async waitForTurn() { return "completed" },
+      close() {},
+    })
+    const result = await runHandoff(event, { mode: "auto", project: directory, stateDir: join(directory, "s2"),
+      connect, allowDirectPirten: true, getPolicy: async () => barePolicy })
+    expect(result.systemMessage).toContain("已创建网关续接会话")
+    const startParams = started.find(([m]) => m === "thread/start")?.[1]
+    expect(startParams.modelProvider).toBe("OpenAI")
+    expect(startParams.model).toBe(model)
   })
 })
