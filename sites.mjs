@@ -153,6 +153,9 @@ export const SITES = Object.freeze({
     // batchSwitching: true 开启。
     turnLimit: Object.freeze({ unit: "model", max: 100 }),
     preserveHistory: true,
+    // 双上限长会话续跑：100 轮靠无损 JSON 检查点折叠（80 触发/留 14/固定步长 66），
+    // 100 次累计调用靠会话别名轮换（90 次主动轮换 + 撞限去重轮换重试完整历史）。
+    sessionContinuity: true,
     // 上游上下文窗口声明按官网单会话 250K 输入上限收敛（避免客户端按 1.05M 用到爆）。
     contextLimit: Object.freeze({ context: 250000, input: 250000, output: 128000 }),
     // 不列 ultra：Codex 的 ultra 会派生子代理，与 Pirten 禁子代理规则冲突；请求里的 ultra 也降为 max。

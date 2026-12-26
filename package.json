@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-gateways",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "magpie provider plugin: 星驰、ChatflowsAI、OmniAI、Apifuli、Apikey Casa、轻享AI、OpenMinds、AGI、KEY RUO、Pirten、JarvisAI 编程网关，以及 NewAPI / Sub2API 网关聚合，支持登录、额度与每日签到",
   "type": "module",
   "main": "./index.mjs",
@@ -23,6 +23,7 @@
     "LICENSE",
     "icon.svg",
     "pirten-compact.mjs",
+    "pirten-continuity.mjs",
     "pirten-compact.middleware.mjs"
   ],
   "keywords": [
@@ -67,7 +68,6 @@
     "options": {
       "historyPacking": true,
       "presetTurnLimits": true,
-      "preserveHistory": true,
       "compactModel": "qingxiang/gpt-6.1-sol",
       "batchSwitching": false,
       "repackQuantum": 15,

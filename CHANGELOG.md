@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.18.0 (2026-12-26)
+
+### Added
+
+- **Pirten 双上限长会话续跑 `sessionContinuity`（默认开启，Pirten 专属）**：
+  - 针对 `本会话累计调用已达 N 次上限`（400/429/SSE `response.failed`）：新增 `SessionAliasPool` 会话别名轮换（`session_id`/`x-session-id`/`prompt_cache_key` 及已有会话头同步替换，**不改动原始历史与工具记录**），每 90 次请求主动轮换一次；撞限时零输出换别名静默重试最多 2 次，并发撞限去重共用同一新别名。
+  - 针对 `当前会话已达 N 轮上限`（400，上游按历史轨迹关联）：新增无损 JSON 检查点折叠（`pirten-continuity.mjs`），80 个可见模型轮触发、固定步长折叠 66 轮、保留最近 14 个原生模型轮，旧历史以 JSONL 原文记录无损写入检查点（不摘要、不截断，仅剥离归档旧 `encrypted_content` 并提取图片/文件为附件索引），固定步长保证相邻轮检查点字节级不变以命中前缀缓存。若上游仍报轮次上限，再做一次保留最近 4 轮的应急折叠重试。
+  - 重试均失败时返回干净的 HTTP 503（`pirten_call_boundary` / `pirten_turn_boundary`，文案避开配额关键词）供 Magpie 路由切换下一账号/成员，而不是把上游 400/429 交给路由导致不换号或直接休息 15 分钟。绕过中间件直达 loader 的压缩请求兜底状态码同样改为 503 `pirten_compaction_blocked`。
+  - 设置 `sessionContinuity: false` 可关闭续跑恢复纯原样透传。
+
+### Fixed
+
+- **修复全局 `preserveHistory: true` 误关星驰/AGI/KEY RUO 历史打包的问题**：Magpie 会把 `package.json.magpie.options` 默认值物化进插件全局 `options`，此前非 Pirten 站点在 `preserveHistory: true` 下会被连带关闭 `historyPacking` 与 `routeAwayLongSessions`。现在 `preserveHistory` 与 `sessionContinuity` 严格按站点配置作用域生效，并从 `package.json.magpie.options` 移除这两项全局默认键（可手动添加覆盖）。
+
+
 ## 0.17.0 (2026-12-26)
 
 ### Added

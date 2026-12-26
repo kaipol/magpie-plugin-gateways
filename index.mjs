@@ -38,6 +38,10 @@ import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } 
 import { bufferStreamResponse, inspectStreamTurnLimit } from "./stream-limits.mjs"
 import { expandPirtenCompactionItems, isPirtenCompactRequest } from "./pirten-compact.mjs"
 import {
+  SessionAliasPool, applySessionAlias, foldPirtenLosslessHistory, isPirtenCallLimitMessage,
+  isPirtenTurnLimitMessage, sessionIdentityKey,
+} from "./pirten-continuity.mjs"
+import {
   hasResponseOutput, isClientRejection, isNonInteractiveClientRejection, isResponsesPost,
   rejectsToolCalls, recoveryFailure, recoveryKind, recoveryPlan, recoveryRequestAllowed, recoveryTransportFailure,
   readRecoveryText, waitForRecovery,
@@ -967,7 +971,7 @@ function batchSessionUuid(seed, tag, index) {
 // 把 Responses 请求体改写成网关能接受的形式。
 function normalizeResponsesBody(text, {
   historyPacking = true, maxTurns, maxModelTurns, preserveMax = false, dropUltra = false, expandCompaction = false,
-  forceXhigh = false, aggressive = false, userInputOnly = false, repackQuantum, batch,
+  forceXhigh = false, aggressive = false, userInputOnly = false, repackQuantum, batch, losslessFold,
 } = {}) {
   let body
   try {
@@ -1047,7 +1051,9 @@ function normalizeResponsesBody(text, {
 [execution batch ${batch.index} · ${batch.ref}]`
     }
   }
-  if (historyPacking && !batched) {
+  if (losslessFold && !batched && Array.isArray(body.input)) {
+    body.input = foldPirtenLosslessHistory(body.input, losslessFold)
+  } else if (historyPacking && !batched) {
     body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
   }
   return JSON.stringify(body)
@@ -1626,6 +1632,8 @@ function emailOf(auth) {
   return auth?.accountId ?? auth?.metadata?.email ?? undefined
 }
 
+const defaultSessionAliasPool = new SessionAliasPool({ rotateEvery: 90 })
+
 export const _internal = {
   normalizeResponsesBody,
   pickUserAgent,
@@ -1661,7 +1669,7 @@ export const _internal = {
   DEFAULT_UA,
   CODEX_UA,
   hasCurrentCodexUserAgent,
-  batchSessionUuid,
+  batchSessionUuid, defaultSessionAliasPool,
 }
 
 // 只缓冲 Responses 的 SSE。Chat Completions 用 [DONE] 结束，现有扫描器
@@ -1740,6 +1748,19 @@ const sessionBatchFloors = new Map()
 // 同一凭据在 2 分钟内本地复用该 403 响应，不打网络；暂停只能由上游解除。
 const PASS_RATE_COOLDOWN_MS = 2 * 60 * 1000
 const passRateCooldowns = new Map()
+// 会话边界兜底：返回 503（不是 400/429），且文案不含“上限/额度/limit/quota”，
+// 避免 Magpie 把 key 误判为 failQuota 休息 15 分钟，同时允许路由组切换下一成员。
+function pirtenSessionBoundaryResponse(kind) {
+  return Response.json({
+    error: {
+      type: "upstream_error",
+      code: kind === "turn" ? "pirten_turn_boundary" : "pirten_call_boundary",
+      message: kind === "turn"
+        ? "Pirten session turn boundary reached after lossless checkpoint handoff; routing may switch to another account or start a fresh session."
+        : "Pirten session call boundary reached after session-alias rollover; routing may switch to another account or start a fresh session.",
+    },
+  }, { status: 503 })
+}
 function isPassRateSuspension(status, text) {
   return Number(status) === 403 &&
     /通过率过低.{0,15}暂停(?:API)?调用/.test(String(text ?? "").replace(/\s+/g, ""))
@@ -1815,9 +1836,9 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   const conversationLimits = site.conversationLimits !== false
   // preserveHistory（Pirten 默认开启）优先于 historyPacking/routeAwayLongSessions 的默认值：
   // 避免 Magpie 把 package.json 里的 historyPacking:true 默认值传入后覆盖原会话保留策略。
-  const preserveHistory = site.preserveHistory === true
-    ? options?.preserveHistory !== false
-    : options?.preserveHistory === true
+  // 仅站点自身声明 preserveHistory（如 Pirten）时该开关才生效；避免 Magpie 把插件级默认值
+  // 物化进 plugins.json 后误把星驰/AGI/KEY RUO 的 historyPacking 一并关掉。
+  const preserveHistory = site.preserveHistory === true && options?.preserveHistory !== false
   const historyPacking = conversationLimits && !preserveHistory && options?.historyPacking !== false
   // 默认保留 GPT 的 max；只有显式关闭或上游明确拒绝时才降级 xhigh。
   const preserveMax = options?.preserveMax !== false
@@ -1841,6 +1862,10 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   // 关闭对话限制的站点（conversationLimits:false）不受此拦截影响。
   const turnLimitedSite = conversationLimits
   const routeAwayLongSessions = !preserveHistory && options?.routeAwayLongSessions !== false
+  // 无损检查点折叠 + 会话别名轮换：Pirten 默认开启（可 sessionContinuity: false 关闭）。
+  const sessionContinuity = site.sessionContinuity === true && options?.sessionContinuity !== false
+  const sessionAliasPool = options?.sessionAliasPool instanceof SessionAliasPool
+    ? options.sessionAliasPool : defaultSessionAliasPool
   // 归档边界按 repackQuantum 对齐（默认 15，实际上限为预算的 1/4）。
   const repackQuantum = Number.isSafeInteger(options?.repackQuantum) && options.repackQuantum > 0
     ? Math.min(options.repackQuantum, 60)
@@ -2599,6 +2624,12 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             let batchRetried = 0
             let localSuspension = null
             const suspensionCacheKey = `${baseUrl}|${key}`
+            let sessionContinuityActive = false
+            let sessionKey = ""
+            let currentAlias = ""
+            let lastSentAlias = ""
+            let callLimitRetries = 0
+            let emergencyFoldRetried = false
             const applyBatchHeaders = (index) => {
               if (!batchEnabled || index < 1 || claudeRequest || !credentialAllowed) return
               headers.set("session-id", batchSessionUuid(batchSeed, "session-id", index))
@@ -2607,12 +2638,23 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               if (headers.has("x-session-id")) headers.set("x-session-id", batchSessionUuid(batchSeed, "x-session-id", index))
               if (headers.has("session_id")) headers.set("session_id", batchSessionUuid(batchSeed, "session_id", index))
             }
-            const serializeRequest = async (extras = {}, index = batchIndex) => {
+            const serializeRequest = async (extras = {}, index = batchIndex, aliasInfo = undefined) => {
+              const useContinuity = sessionContinuityActive && !batchEnabled
               serialized = normalizeResponsesBody(originalText, {
                 ...(await packingOptions()),
                 batch: batchEnabled ? { index, ref: batchRef, seed: batchSeed } : undefined,
+                losslessFold: useContinuity ? {
+                  triggerTurns: 80,
+                  retainTurns: aliasInfo?.retainTurns ?? 14,
+                  force: Boolean(aliasInfo?.forceFold ?? emergencyFoldRetried),
+                } : undefined,
                 ...extras,
               })
+              const alias = aliasInfo?.alias ?? currentAlias
+              if (useContinuity && alias) {
+                serialized = JSON.stringify(applySessionAlias(headers, JSON.parse(serialized), alias))
+                lastSentAlias = alias
+              }
               body = encode(serialized)
               applyBatchHeaders(index)
             }
@@ -2742,9 +2784,21 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                       error: {
                         type: "invalid_request_error",
                         code: "pirten_compaction_blocked",
-                        message: "Pirten 不支持上下文压缩：压缩摘要请求应由 compactModel 备用模型执行（请在插件选项中配置已登录的不限轮数模型），或直接新开会话继续。",
+                        message: "Pirten does not accept context compaction; compactModel middleware was not reached, so routing should try a non-Pirten member or the client should start a new session.",
                       },
-                    }, { status: 400 })
+                    }, { status: 503 })
+                  }
+                } catch {}
+              }
+              if (sessionContinuity && credentialAllowed && !claudeRequest && !multipart) {
+                try {
+                  const parsedForSession = JSON.parse(originalText)
+                  if (parsedForSession && typeof parsedForSession === "object" &&
+                      (Array.isArray(parsedForSession.input) || typeof parsedForSession.input === "string") &&
+                      isResponsesPost(input, init, baseUrl)) {
+                    sessionKey = `${baseUrl}|${sessionIdentityKey(headers, parsedForSession)}`
+                    currentAlias = sessionAliasPool.reserve(sessionKey).alias
+                    sessionContinuityActive = true
                   }
                 } catch {}
               }
@@ -2924,7 +2978,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                 try {
                   inspected = scope || canFallbackUa || peekForMax || canRecover || canRetryLoop ? await inspectStreamTurnLimit(fetched,
                     (_limit, feedback) => rememberFeedback(feedback), {
-                      peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax || canRecover || canRetryLoop,
+                      peek: sessionContinuityActive || (historyPacking && !turnRetried && canPack) || canFallbackUa || peekForMax || canRecover || canRetryLoop,
                       recovery: canRecover || canRetryLoop,
                       onFailure: async failure => {
                         if (toolScope && failure && rejectsToolCalls(failure)) {
@@ -3030,6 +3084,36 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               // 滚动 1 小时的用户输入上限：历史重排不会解除，直接给出提示。
               if (userTurnLimit && isHourlyUserLimit(errorText, userTurnLimit)) {
                 return sessionTurnLimitResponse(chatflowsTurnLimitMessage(userTurnLimit, userTurnLimit.windowMs))
+              }
+              if (sessionContinuityActive && !batchEnabled && replayable && !multipart && !outputStarted && !incompleteError) {
+                const callLimitHit = isPirtenCallLimitMessage(errorText) || feedback?.metric === "call"
+                const turnLimitHit = !callLimitHit && (isPirtenTurnLimitMessage(errorText) ||
+                  (feedback !== undefined && feedback.metric !== "call"))
+                if (callLimitHit) {
+                  if (callLimitRetries < 2) {
+                    callLimitRetries++
+                    // 并发同会话撞限时复用已被并发请求轮换出的新别名，避免一次撞限翻倍轮换。
+                    const next = sessionAliasPool.reserve(sessionKey, { forceRotate: true, previousAlias: lastSentAlias })
+                    currentAlias = next.alias
+                    await serializeRequest({}, batchIndex, { alias: currentAlias })
+                    if (res.body) await res.body.cancel().catch(() => {})
+                    continue
+                  }
+                  if (res.body) await res.body.cancel().catch(() => {})
+                  return pirtenSessionBoundaryResponse("call")
+                }
+                if (turnLimitHit) {
+                  if (!emergencyFoldRetried) {
+                    emergencyFoldRetried = true
+                    const next = sessionAliasPool.reserve(sessionKey, { forceRotate: true, previousAlias: lastSentAlias })
+                    currentAlias = next.alias
+                    await serializeRequest({}, batchIndex, { alias: currentAlias, retainTurns: 4, forceFold: true })
+                    if (res.body) await res.body.cancel().catch(() => {})
+                    continue
+                  }
+                  if (res.body) await res.body.cancel().catch(() => {})
+                  return pirtenSessionBoundaryResponse("turn")
+                }
               }
               if (scope && feedback !== undefined) {
                 await rememberFeedback(feedback)

@@ -136,7 +136,7 @@ test("默认 preserve：15~100 轮工具会话不改写工具调用、不替换�
       return Response.json({ output: [] })
     }
     try {
-      const client = await loader(directory)
+      const client = await loader(directory, { sessionContinuity: false })
       for (const count of [15, 19, 20, 25, 40, 60, 85]) {
         const response = await send(client, toolConversation(count))
         expect(response.status).toBe(200)
@@ -178,10 +178,10 @@ test("即使宿主传入 package.json 全部默认选项（historyPacking/routeA
       const longInput = toolConversation(120)
       expect((await send(client, longInput)).status).toBe(200)
       expect(bodies).toHaveLength(1)
-      expect(bodies[0].input.filter(item => item.type === "function_call")).toHaveLength(120)
-      expect(bodies[0].input.filter(item => item.role === "user")[0].content).toContain(RULE)
       expect(JSON.stringify(bodies[0].input)).not.toContain("EXECUTION BATCH")
-      expect(bodies[0].prompt_cache_key).toBe("cache-original")
+      // sessionContinuity 无损检查点生效：检查点里完整保留 RULE，且可见原生工具轮低于 80
+      expect(JSON.stringify(bodies[0].input[0])).toContain(RULE)
+      expect(bodies[0].input.filter(item => item.type === "function_call").length).toBeLessThan(80)
     } finally {
       globalThis.fetch = original
     }
@@ -201,7 +201,7 @@ test("默认 preserve：Pirten 报 429 或 400 会话累计调用上限时原样
         return Response.json({ error: { code: "rate_limit_exceeded", message } }, { status })
       }
       try {
-        const response = await send(await loader(directory), toolConversation(95))
+        const response = await send(await loader(directory, { sessionContinuity: false }), toolConversation(95))
         expect(response.status).toBe(status)
         const body = await response.json()
         expect(body.error.message).toBe(message)
@@ -443,7 +443,7 @@ test("直达 Pirten loader 的压缩请求被本地拦截，不向 Pirten 发出
     try {
       const client = await loader(directory)
       const res = await send(client, [{ role: "user", content: "历史" }, { type: "compaction_trigger" }])
-      expect(res.status).toBe(400)
+      expect(res.status).toBe(503)
       expect((await res.json()).error.code).toBe("pirten_compaction_blocked")
       expect(calls).toBe(0)
 
