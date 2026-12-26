@@ -30,6 +30,11 @@ export function isPirtenTurnLimitMessage(text) {
   return /(?:当前|本)?会话已达\s*\d+\s*轮\s*(?:上限|限制)|当前会话已达\s*\d+\s*轮上限/i.test(String(text ?? ""))
 }
 
+// 第三种独立硬上限：单会话上下文 token 接近 250K（「当前会话上下文已接近 250K 上限，请直接新开一个会话继续」）。
+export function isPirtenContextLimitMessage(text) {
+  return /(?:上下文|context).{0,24}(?:接近|达到|超过|已满|逼近|approaching|reached|exceed).{0,24}(?:上限|限制|limit|cap)|接近\s*\d+\s*[kK]\s*(?:tokens?\s*)?上限|最大上下文.{0,12}(?:上限|限制)/i.test(String(text ?? ""))
+}
+
 function isModelItem(item) {
   if (!item || typeof item !== "object") return false
   if (item.role === "assistant" && (item.type === "message" || item.type === undefined)) return true
@@ -317,4 +322,143 @@ export function applySessionAlias(headers, bodyObj, alias) {
     if (headers.has(name)) headers.set(name, alias)
   }
   return { ...bodyObj, prompt_cache_key: alias }
+}
+
+// 粗粒度但保守的混合中英文 token 估算：CJK 字符按 ~1.1 token、其余按 ~0.29 token 计。
+export function estimatePirtenTokens(value) {
+  const s = typeof value === "string" ? value : JSON.stringify(value ?? "")
+  let cjk = 0
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 0x2e80) cjk++
+  }
+  return Math.ceil(cjk * 1.1 + (s.length - cjk) * 0.29)
+}
+
+const ARCHIVE_TOOL_HEAD = 400
+const ARCHIVE_TOOL_TAIL = 400
+
+function isToolOutputItem(item) {
+  if (!item || typeof item !== "object") return false
+  if (item.role === "tool") return true
+  return typeof item.type === "string" && item.type.endsWith("_call_output")
+}
+
+function excerptString(text, head = ARCHIVE_TOOL_HEAD, tail = ARCHIVE_TOOL_TAIL) {
+  if (typeof text !== "string" || text.length <= head + tail + 120) return text
+  return `${text.slice(0, head)}\n...[older tool output excerpted for context budget]...\n${text.slice(-tail)}`
+}
+
+function compactDataUrls(value, depth = 0) {
+  if (depth > 6) return value
+  if (typeof value === "string") {
+    return value.startsWith("data:") && value.length > 512 ? "[media omitted in archive]" : value
+  }
+  if (Array.isArray(value)) return value.map(v => compactDataUrls(v, depth + 1))
+  if (value && typeof value === "object") {
+    const out = {}
+    for (const [k, v] of Object.entries(value)) out[k] = k === "encrypted_content" ? undefined : compactDataUrls(v, depth + 1)
+    return out
+  }
+  return value
+}
+
+// 归档记录序列化只取决于记录自身（与切点无关），因此切点后移时已入档的前缀字节保持不变。
+function budgetArchiveLines(item) {
+  if (!item || typeof item !== "object") return [JSON.stringify({ item })]
+  if (isPirtenCheckpointItem(item)) {
+    const text = Array.isArray(item.content) ? item.content[0]?.text ?? "" : String(item.content ?? "")
+    const inner = text.slice(PIRTEN_CHECKPOINT_HEADER.length, text.endsWith(PIRTEN_CHECKPOINT_FOOTER) ? -PIRTEN_CHECKPOINT_FOOTER.length : undefined)
+    const out = []
+    for (const raw of inner.split("\n")) {
+      try {
+        const parsed = JSON.parse(raw)?.item ?? JSON.parse(raw)
+        out.push(...budgetArchiveLines(parsed))
+      } catch { /* 跳过损坏行 */ }
+    }
+    return out
+  }
+  const copy = compactDataUrls(item)
+  if (copy.type === "reasoning" && copy.encrypted_content) delete copy.encrypted_content
+  if (isToolOutputItem(copy)) {
+    if (typeof copy.output === "string") copy.output = excerptString(copy.output)
+    if (typeof copy.content === "string") copy.content = excerptString(copy.content)
+    if (Array.isArray(copy.output)) {
+      copy.output = copy.output.map(b => b && typeof b.text === "string" ? { ...b, text: excerptString(b.text) } : b)
+    }
+  }
+  return [JSON.stringify({ item: copy })]
+}
+
+// 高低水位 token 预算：超过 maxTokens 时把早期历史折成有界检查点（user 原文不删，归档工具输出截为头尾摘录，
+// 旧 reasoning 密文剥离），并把原生可见尾部模型轮限制在 maxTailTurns 内；水位之间完全不改写以保持缓存命中。
+export function enforcePirtenTokenBudget(input, {
+  overheadTokens = 0,
+  maxTokens = 170000,
+  targetTokens,
+  retainTurns = 8,
+  maxTailTurns = 40,
+} = {}) {
+  if (!Array.isArray(input) || input.length < 4) return input
+  const max = Math.max(2000, Math.floor(Number(maxTokens) || 170000))
+  const totalEstimate = overheadTokens + estimatePirtenTokens(JSON.stringify(input))
+  if (totalEstimate <= max) return input
+
+  const target = Math.min(Math.floor(max * 0.72), targetTokens ?? Infinity)
+  const targetInput = Math.max(Math.floor(max * 0.2), Math.floor(target - overheadTokens))
+
+  // 展开已有检查点（若有），避免嵌套转义膨胀
+  const flatItems = []
+  for (const item of input) {
+    if (isPirtenCheckpointItem(item)) {
+      for (const line of budgetArchiveLines(item)) {
+        try { flatItems.push(JSON.parse(line).item) } catch {}
+      }
+    } else flatItems.push(item)
+  }
+
+  const n = flatItems.length
+  const lines = new Array(n)
+  const lineTokens = new Array(n)
+  const itemTokens = new Array(n)
+  const modelFlags = new Array(n)
+  const runStarts = []
+  for (let i = 0; i < n; i++) {
+    lines[i] = budgetArchiveLines(flatItems[i])
+    lineTokens[i] = lines[i].reduce((acc, l) => acc + estimatePirtenTokens(l), 0)
+    itemTokens[i] = estimatePirtenTokens(JSON.stringify(flatItems[i]))
+    const m = isModelItem(flatItems[i])
+    modelFlags[i] = m
+    if (m && (i === 0 || !modelFlags[i - 1])) runStarts.push(i)
+  }
+  const prefixLines = new Float64Array(n + 1)
+  const suffixItems = new Float64Array(n + 1)
+  const suffixTurns = new Int32Array(n + 1)
+  for (let i = n - 1; i >= 0; i--) {
+    suffixItems[i] = suffixItems[i + 1] + itemTokens[i]
+    suffixTurns[i] = suffixTurns[i + 1] + (modelFlags[i] && (i === 0 || !modelFlags[i - 1]) ? 1 : 0)
+  }
+  for (let i = 0; i < n; i++) prefixLines[i + 1] = prefixLines[i] + lineTokens[i] + 16
+
+  const wrapperTokens = estimatePirtenTokens(PIRTEN_CHECKPOINT_HEADER + PIRTEN_CHECKPOINT_FOOTER) + 32
+  const costAt = cut => Math.ceil(prefixLines[cut] * 1.06) + wrapperTokens + Math.ceil(suffixItems[cut] * 1.08)
+
+  // 候选切点：模型段起点（不拆 reasoning/tool_call 连续段），同时约束原生尾部模型轮 <= maxTailTurns
+  const candidates = runStarts.filter(c => c > 0 && c < n && suffixTurns[c] <= maxTailTurns)
+  if (!candidates.length) return input
+
+  let best = candidates[candidates.length - 1]
+  for (const c of candidates) {
+    if (costAt(c) <= targetInput) { best = c; break }
+  }
+  // 若所有切点都超预算（例如单个超大尾轮），选成本最小者
+  if (costAt(best) > targetInput) {
+    for (const c of candidates) if (costAt(c) < costAt(best)) best = c
+  }
+  if (best <= 0 || best >= n) return input
+
+  const archiveLines = []
+  for (let i = 0; i < best; i++) archiveLines.push(...lines[i])
+  const checkpointText = PIRTEN_CHECKPOINT_HEADER + archiveLines.join("\n") + PIRTEN_CHECKPOINT_FOOTER
+  const checkpointItem = { role: "user", content: [{ type: "input_text", text: checkpointText }] }
+  return [checkpointItem, ...flatItems.slice(best)]
 }

@@ -156,8 +156,9 @@ export const SITES = Object.freeze({
     // 双上限长会话续跑：100 轮靠无损 JSON 检查点折叠（80 触发/留 14/固定步长 66），
     // 100 次累计调用靠会话别名轮换（90 次主动轮换 + 撞限去重轮换重试完整历史）。
     sessionContinuity: true,
-    // 上游上下文窗口声明按官网单会话 250K 输入上限收敛（避免客户端按 1.05M 用到爆）。
-    contextLimit: Object.freeze({ context: 250000, input: 250000, output: 128000 }),
+    // 上游在总输入接近 250K（实测 ~245K）就报 400 上下文上限；向客户端声明 200K，
+    // 让客户端提前自动压缩（压缩请求由中间件改道 compactModel），loader 另有 170K token 预算兜底。
+    contextLimit: Object.freeze({ context: 200000, input: 200000, output: 128000 }),
     // 不列 ultra：Codex 的 ultra 会派生子代理，与 Pirten 禁子代理规则冲突；请求里的 ultra 也降为 max。
     dropUltra: true,
     // 压缩请求默认由网关中间件改道到 options.compactModel（默认 qingxiang/gpt-6.1-sol），

@@ -8,8 +8,11 @@ import {
   PIRTEN_CHECKPOINT_HEADER,
   SessionAliasPool,
   countPirtenModelTurns,
+  enforcePirtenTokenBudget,
+  estimatePirtenTokens,
   foldPirtenLosslessHistory,
   isPirtenCheckpointItem,
+  isPirtenContextLimitMessage,
 } from "../pirten-continuity.mjs"
 
 const base = "https://free.pirten.com/v1"
@@ -355,5 +358,93 @@ test("全局 options 被 Magpie 写入 preserveHistory/sessionContinuity 时也�
     expect(JSON.stringify(bodies[0].input)).not.toContain("pirten-continuation-checkpoint")
     // 星驰按自身预设打包历史，不会原样塞 120 个工具调用
     expect(bodies[0].input.filter(x => x.type === "function_call").length).toBeLessThan(120)
+  })
+})
+
+const CTX_LIMIT_TEXT = "Pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）"
+
+function makeHeavyHistory(modelTurns, outputChars = 8000) {
+  const input = [{ role: "user", content: `原始任务。重要约束：${RULE}。` }]
+  for (let t = 1; t <= modelTurns; t++) {
+    input.push({ type: "function_call", id: `fc_${t}`, call_id: `call_${t}`, name: "read_file", arguments: JSON.stringify({ path: `src/file-${t}.ts` }) })
+    input.push({ type: "function_call_output", call_id: `call_${t}`, output: `文件内容${t}:` + "代码行 abc def ".repeat(Math.ceil(outputChars / 14)).slice(0, outputChars) })
+  }
+  input.push({ role: "user", content: `最新指令 ${modelTurns}：请继续下一步` })
+  return input
+}
+
+test("250K 上下文上限识别准确，token 预算函数主动压缩归档且保留 user 原文与工具配对", () => {
+  expect(isPirtenContextLimitMessage(CTX_LIMIT_TEXT)).toBe(true)
+  expect(isPirtenContextLimitMessage("Pirten: 你今日的免费额度已用完，北京时间零点恢复")).toBe(false)
+  expect(isPirtenContextLimitMessage(CALL_LIMIT_TEXT)).toBe(false)
+  expect(isPirtenContextLimitMessage(TURN_LIMIT_TEXT)).toBe(false)
+
+  const input = makeHeavyHistory(40, 8000)
+  expect(enforcePirtenTokenBudget(input, { maxTokens: 500000 })).toBe(input)
+  const budgeted = enforcePirtenTokenBudget(input, { maxTokens: 30000, overheadTokens: 3000 })
+  expect(isPirtenCheckpointItem(budgeted[0])).toBe(true)
+  assertPairedTools(budgeted)
+  const text = JSON.stringify(budgeted)
+  expect(text).toContain(RULE)
+  expect(text).toContain("最新指令 40：请继续下一步")
+  expect(text).toContain("excerpted for context budget")
+  expect(estimatePirtenTokens(text) + 3000).toBeLessThan(30000)
+  expect(countPirtenModelTurns(budgeted)).toBeLessThanOrEqual(40)
+})
+
+test("未到 80 轮但 token 超预算时提前折档发送；撞 250K 上限自动缩减换别名静默重试，后续请求沿用学习预算", async () => {
+  await withDirectory(async directory => {
+    const bodies = []
+    let failCount = 1
+    const original = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      const b = parseBody(init)
+      bodies.push(b)
+      if (failCount-- > 0) return Response.json({ error: { message: CTX_LIMIT_TEXT } }, { status: 400 })
+      return Response.json({ status: "completed", output: [] })
+    }
+    try {
+      const { client } = await makeLoader(directory, { pirtenMaxInputTokens: 60000 })
+      const heavy = makeHeavyHistory(30, 9000)
+      const res = await post(client, heavy, { "session-id": "zcode-ctx-250k-retry-unique-1" })
+      expect(res.status).toBe(200)
+      expect(bodies).toHaveLength(2)
+      // 第一次发送前就已按 60K token 预算折档（无需等到 80 轮），撞 250K 后第二次更小且换了新别名
+      expect(isPirtenCheckpointItem(bodies[0].input[0])).toBe(true)
+      expect(JSON.stringify(bodies[1].input).length).toBeLessThan(JSON.stringify(bodies[0].input).length)
+      expect(bodies[1].prompt_cache_key).not.toBe(bodies[0].prompt_cache_key)
+      expect(JSON.stringify(bodies[1].input)).toContain(RULE)
+      assertPairedTools(bodies[1].input)
+
+      // 下一次普通请求沿用学习到的收紧预算，且同样不超过预算水位
+      const res2 = await post(client, makeHeavyHistory(32, 9000), { "session-id": "zcode-ctx-250k-retry-unique-1" })
+      expect(res2.status).toBe(200)
+      expect(bodies).toHaveLength(3)
+      expect(estimatePirtenTokens(JSON.stringify(bodies[2].input))).toBeLessThan(60000)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+})
+
+test("250K 上下文重试仍失败时返回无配额关键词的 503，避免上游「上限」触发 Magpie 休息 key 15 分钟", async () => {
+  await withDirectory(async directory => {
+    let calls = 0
+    const original = globalThis.fetch
+    globalThis.fetch = async () => {
+      calls++
+      return Response.json({ error: { message: CTX_LIMIT_TEXT } }, { status: 400 })
+    }
+    try {
+      const { client } = await makeLoader(directory, { pirtenMaxInputTokens: 40000 })
+      const res = await post(client, makeHeavyHistory(20, 5000), { "session-id": "zcode-ctx-250k-fail-unique-2" })
+      expect(res.status).toBe(503)
+      const body = await res.text()
+      expect(JSON.parse(body).error.code).toBe("pirten_context_boundary")
+      expect(/上限|额度|limit|quota/i.test(body)).toBe(false)
+      expect(calls).toBe(3)
+    } finally {
+      globalThis.fetch = original
+    }
   })
 })

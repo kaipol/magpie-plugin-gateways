@@ -86,7 +86,7 @@ test("Pirten 是独立供应商，无签到，默认保留原会话并配置 100
   expect(site.turnLimit).toEqual({ unit: "model", max: 100 })
   expect(site.preserveHistory).toBe(true)
   expect(site.dropUltra).toBe(true)
-  expect(site.contextLimit).toEqual({ context: 250000, input: 250000, output: 128000 })
+  expect(site.contextLimit).toEqual({ context: 200000, input: 200000, output: 128000 })
   expect(site.handoff).toEqual({ turnThreshold: 78, contextTokens: 180000 })
 
   const plugin = await PirtenPlugin({}, {})
@@ -96,7 +96,7 @@ test("Pirten 是独立供应商，无签到，默认保留原会话并配置 100
   expect(cfg.provider.pirten.models[model].variants.ultra).toBeUndefined()
   expect(cfg.provider.pirten.models[model].variants.max).toEqual({})
   expect(cfg.provider.pirten.models[model].variants.persistent).toEqual({})
-  expect(cfg.provider.pirten.models[model].limit).toEqual({ context: 250000, input: 250000, output: 128000 })
+  expect(cfg.provider.pirten.models[model].limit).toEqual({ context: 200000, input: 200000, output: 128000 })
   const labels = plugin.auth.methods.map(item => item.label)
   expect(labels.length).toBe(3)
   expect(labels.some(label => label.includes("自动签到"))).toBe(false)
@@ -261,8 +261,8 @@ test("Pirten 不列 ultra 且把 ultra 降为 max、去掉子代理工具；保�
       const plugin = await PirtenPlugin({ directory }, { toolProbe: false })
       const client = await plugin.auth.loader(async () => ({ type: "api", key: "sk-pirten-efforts" }))
       const models = await plugin.provider.models({ models: {} }, { auth: { type: "api", key: "sk-pirten-efforts" } })
-      expect(models[model].limit.context).toBe(250000)
-      expect(models[model].limit.input).toBe(250000)
+      expect(models[model].limit.context).toBe(200000)
+      expect(models[model].limit.input).toBe(200000)
       expect(models[model].variants.ultra).toBeUndefined()
       for (const effort of ["ultra", "max", "persistent"]) {
         expect((await send(client, toolConversation(2), {}, {

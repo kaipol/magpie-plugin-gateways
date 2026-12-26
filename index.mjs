@@ -38,7 +38,8 @@ import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } 
 import { bufferStreamResponse, inspectStreamTurnLimit } from "./stream-limits.mjs"
 import { expandPirtenCompactionItems, isPirtenCompactRequest } from "./pirten-compact.mjs"
 import {
-  SessionAliasPool, applySessionAlias, foldPirtenLosslessHistory, isPirtenCallLimitMessage,
+  SessionAliasPool, applySessionAlias, enforcePirtenTokenBudget, estimatePirtenTokens,
+  foldPirtenLosslessHistory, isPirtenCallLimitMessage, isPirtenContextLimitMessage,
   isPirtenTurnLimitMessage, sessionIdentityKey,
 } from "./pirten-continuity.mjs"
 import {
@@ -1053,6 +1054,13 @@ function normalizeResponsesBody(text, {
   }
   if (losslessFold && !batched && Array.isArray(body.input)) {
     body.input = foldPirtenLosslessHistory(body.input, losslessFold)
+    const overheadTokens = estimatePirtenTokens(JSON.stringify([body.instructions ?? "", body.tools ?? []]))
+    body.input = enforcePirtenTokenBudget(body.input, {
+      overheadTokens,
+      maxTokens: losslessFold.maxTokens ?? 170000,
+      targetTokens: losslessFold.targetTokens,
+      retainTurns: 8,
+    })
   } else if (historyPacking && !batched) {
     body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
   }
@@ -1751,15 +1759,36 @@ const passRateCooldowns = new Map()
 // 会话边界兜底：返回 503（不是 400/429），且文案不含“上限/额度/limit/quota”，
 // 避免 Magpie 把 key 误判为 failQuota 休息 15 分钟，同时允许路由组切换下一成员。
 function pirtenSessionBoundaryResponse(kind) {
+  const code = kind === "turn" ? "pirten_turn_boundary" : kind === "context" ? "pirten_context_boundary" : "pirten_call_boundary"
+  const message = kind === "turn"
+    ? "Pirten session turn boundary reached after lossless checkpoint handoff; routing may switch to another account or start a fresh session."
+    : kind === "context"
+      ? "Pirten session context size reached provider cap after local budget compaction; routing may switch to another account or start a fresh session."
+      : "Pirten session call boundary reached after session-alias rollover; routing may switch to another account or start a fresh session."
   return Response.json({
-    error: {
-      type: "upstream_error",
-      code: kind === "turn" ? "pirten_turn_boundary" : "pirten_call_boundary",
-      message: kind === "turn"
-        ? "Pirten session turn boundary reached after lossless checkpoint handoff; routing may switch to another account or start a fresh session."
-        : "Pirten session call boundary reached after session-alias rollover; routing may switch to another account or start a fresh session.",
-    },
+    error: { type: "upstream_error", code, message },
   }, { status: 503 })
+}
+
+// 某会话一旦撞过上游 250K 上下文上限，记录收紧后的本地 token 预算，后续请求在发送前就避开该水位。
+const sessionContextCaps = new Map()
+function learnedContextCap(sessionKey, now = Date.now()) {
+  if (!sessionKey) return undefined
+  const row = sessionContextCaps.get(sessionKey)
+  if (!row) return undefined
+  if (row.until < now) { sessionContextCaps.delete(sessionKey); return undefined }
+  return row.cap
+}
+function tightenContextCap(sessionKey, cap, now = Date.now()) {
+  if (!sessionKey) return cap
+  if (sessionContextCaps.size > 512) {
+    for (const [k, v] of sessionContextCaps) if (v.until < now) sessionContextCaps.delete(k)
+    while (sessionContextCaps.size > 512) sessionContextCaps.delete(sessionContextCaps.keys().next().value)
+  }
+  const prev = learnedContextCap(sessionKey, now)
+  const next = prev === undefined ? cap : Math.min(prev, cap)
+  sessionContextCaps.set(sessionKey, { cap: next, until: now + 2 * 60 * 60 * 1000 })
+  return next
 }
 function isPassRateSuspension(status, text) {
   return Number(status) === 403 &&
@@ -1864,6 +1893,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
   const routeAwayLongSessions = !preserveHistory && options?.routeAwayLongSessions !== false
   // 无损检查点折叠 + 会话别名轮换：Pirten 默认开启（可 sessionContinuity: false 关闭）。
   const sessionContinuity = site.sessionContinuity === true && options?.sessionContinuity !== false
+  const pirtenMaxInputTokens = Number(options?.pirtenMaxInputTokens) > 0 ? Number(options.pirtenMaxInputTokens) : 170000
   const sessionAliasPool = options?.sessionAliasPool instanceof SessionAliasPool
     ? options.sessionAliasPool : defaultSessionAliasPool
   // 归档边界按 repackQuantum 对齐（默认 15，实际上限为预算的 1/4）。
@@ -2629,6 +2659,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             let currentAlias = ""
             let lastSentAlias = ""
             let callLimitRetries = 0
+            let contextLimitRetries = 0
+            let contextBudgetTokens = pirtenMaxInputTokens
             let emergencyFoldRetried = false
             const applyBatchHeaders = (index) => {
               if (!batchEnabled || index < 1 || claudeRequest || !credentialAllowed) return
@@ -2647,6 +2679,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   triggerTurns: 80,
                   retainTurns: aliasInfo?.retainTurns ?? 14,
                   force: Boolean(aliasInfo?.forceFold ?? emergencyFoldRetried),
+                  maxTokens: Math.min(aliasInfo?.maxTokens ?? contextBudgetTokens, learnedContextCap(sessionKey) ?? Infinity),
                 } : undefined,
                 ...extras,
               })
@@ -3113,6 +3146,27 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                   }
                   if (res.body) await res.body.cancel().catch(() => {})
                   return pirtenSessionBoundaryResponse("turn")
+                }
+                // 第三种上限：当前会话上下文已接近 250K 上限。收紧学习预算并缩减归档体积后换别名重试；
+                // 重试仍失败返回 503（无「上限/额度/limit/quota」字样），避免 Magpie 误判 failQuota 休息 key 15 分钟。
+                if (isPirtenContextLimitMessage(errorText)) {
+                  const learned = tightenContextCap(sessionKey, Math.max(48000, Math.floor(estimatePirtenTokens(serialized) * 0.78)))
+                  if (contextLimitRetries < 2) {
+                    contextLimitRetries++
+                    contextBudgetTokens = Math.min(Math.floor(contextBudgetTokens * 0.62), learned)
+                    const next = sessionAliasPool.reserve(sessionKey, { forceRotate: true, previousAlias: lastSentAlias })
+                    currentAlias = next.alias
+                    await serializeRequest({}, batchIndex, {
+                      alias: currentAlias,
+                      retainTurns: contextLimitRetries === 1 ? 8 : 4,
+                      maxTokens: contextBudgetTokens,
+                      forceFold: true,
+                    })
+                    if (res.body) await res.body.cancel().catch(() => {})
+                    continue
+                  }
+                  if (res.body) await res.body.cancel().catch(() => {})
+                  return pirtenSessionBoundaryResponse("context")
                 }
               }
               if (scope && feedback !== undefined) {
