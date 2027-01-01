@@ -85,6 +85,32 @@ test("跨站点目标不能携带账号凭据，即使目标也是支持的站�
   })
 })
 
+test("上游请求剥掉 x-magpie-* 头，并中性化 instructions 里的非官方客户端签名", async () => {
+  const seen = []
+  await withFetch(async (url, init = {}) => {
+    seen.push({ headers: new Headers(init.headers), body: init.body })
+    return Response.json({ output: [] })
+  }, async () => {
+    const plugin = await XingchiPlugin({}, { toolProbe: false })
+    const client = await plugin.auth.loader(async () => ({ type: "api", key: "sk-test" }))
+    await client.fetch(`${SITES.xingchi.baseUrl}/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-magpie-fallback": "1", "x-magpie-session": "abc" },
+      body: JSON.stringify({
+        model,
+        input: "hi",
+        instructions: "You are an AI assistant powered by DeepSeek Harness.",
+      }),
+    })
+  })
+  const sent = seen.at(-1)
+  expect(sent.headers.has("x-magpie-fallback")).toBe(false)
+  expect(sent.headers.has("x-magpie-session")).toBe(false)
+  const body = JSON.parse(sent.body)
+  expect(body.instructions).toContain("powered by an AI assistant")
+  expect(body.instructions).not.toMatch(/DeepSeek Harness/i)
+})
+
 test("网页登录、分组模型和工具探测使用所选站点，账号及磁盘缓存互相隔离", async () => {
   await withDirectory(async directory => {
     const saved = []

@@ -47,7 +47,7 @@ test("主 key 从面板消失时标记失效，保留分组 key 并拒绝回落�
   const calls = []
   await withFetch(async (url, init = {}) => {
     const path = new URL(String(url)).pathname
-    calls.push([init.method ?? "GET", path])
+    calls.push([init.method ?? "GET", path, new Headers(init.headers).get("authorization")])
     if (path.endsWith("/groups/available")) return json([{ id: 3 }, { id: 4 }])
     if (path.endsWith("/keys")) return json({
       items: [{ id: 1, group_id: 3, key: "sk-live", status: "active", name: "g3" }],
@@ -56,6 +56,7 @@ test("主 key 从面板消失时标记失效，保留分组 key 并拒绝回落�
       return Response.json({ data: [{ id: "live-model", limit: { context: 200000, output: 16000 } }] })
     }
     if (path.endsWith("/responses")) return Response.json({ output: [] })
+    if (path.endsWith("/usage")) return new Response(null, { status: 401 })
     if (path.endsWith("/usage/dashboard/stats")) {
       return json({ total_actual_cost: 2, today_actual_cost: 1, today_requests: 1, today_tokens: 10 })
     }
@@ -105,7 +106,10 @@ test("主 key 从面板消失时标记失效，保留分组 key 并拒绝回落�
     expect(usage.balance).toBe("10.00 USD")
     expect(usage.windows.some(item => item.name === "主 API key")).toBe(true)
     expect(usage.windows.find(item => item.name === "额度")?.limit).toBe(12)
-    expect(calls.slice(before).some(([, path]) => path.endsWith("/usage"))).toBe(false)
+    // 主 key 失效时 usage 改试分组 key（且绝不回落已吊销的主 key）。
+    const usageCalls = calls.slice(before).filter(([, path]) => path.endsWith("/usage"))
+    expect(usageCalls.length).toBeGreaterThan(0)
+    expect(usageCalls.every(([, , auth]) => auth === "Bearer sk-live")).toBe(true)
   })
 })
 
@@ -207,5 +211,39 @@ test("分组清单临时失败时保留已有路由，不回落到主 key", asyn
       expect(response.status).toBe(200)
     })
     expect(seen).toEqual(["Bearer sk-live"])
+  })
+})
+
+test("主 key 401 时 usage 改试分组 key 并读到网关余额", async () => {
+  const seen = []
+  await withFetch(async (url, init = {}) => {
+    const path = new URL(String(url)).pathname
+    if (path.endsWith("/usage")) {
+      const auth = new Headers(init.headers).get("authorization")
+      seen.push(auth)
+      if (auth === "Bearer sk-dead") return new Response(null, { status: 401 })
+      return Response.json({
+        balance: 100, remaining: 100, mode: "unrestricted",
+        usage: { total: { actual_cost: 10 }, today: {} },
+      })
+    }
+    if (path.endsWith("/usage/dashboard/stats")) {
+      return json({ total_actual_cost: 2, today_actual_cost: 1, today_requests: 1, today_tokens: 10 })
+    }
+    if (path.endsWith("/user/profile")) return json({ balance: 10 })
+    if (path.endsWith("/user/checkin")) {
+      return json({ enabled: true, claimed_today: true, total_count: 1 })
+    }
+    throw new Error(`Unexpected request: ${url}`)
+  }, async () => {
+    const plugin = await XingchiPlugin({}, { toolProbe: false })
+    const auth = {
+      type: "api",
+      key: "sk-dead",
+      metadata: { accessToken: "jwt", groupKeys: { 3: "sk-group" } },
+    }
+    const usage = await plugin.auth.usage(async () => auth)
+    expect(seen).toEqual(["Bearer sk-dead", "Bearer sk-group"])
+    expect(usage.balance).toBe("100.00 USD")
   })
 })
