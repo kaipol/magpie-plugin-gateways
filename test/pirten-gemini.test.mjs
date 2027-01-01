@@ -115,3 +115,32 @@ test("Pirten 的 gemini 请求改走 x-goog-api-key，不再携带 OpenAI Bearer
     })
   })
 })
+
+test("宿主按 loader base 拼出的 /v1/models 路径在上游被改写回 /v1beta/models", async () => {
+  const seen = []
+  await withFetch(async (url, init = {}) => {
+    const target = new URL(String(url))
+    if (target.pathname === "/v1beta/models") {
+      return json({ models: [{ name: `models/${MODEL}`, inputTokenLimit: 1000000, outputTokenLimit: 65536 }] })
+    }
+    if (target.pathname === "/v1/models") return json({ data: [] })
+    seen.push(target.pathname + target.search)
+    return json({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })
+  }, async () => {
+    await withDirectory(async directory => {
+      const plugin = await PirtenPlugin({ directory }, { toolProbe: false })
+      const auth = { type: "api", key: KEY, metadata: { site: "pirten" } }
+      const client = await plugin.auth.loader(async () => auth)
+      const res = await client.fetch(`${base}/models/${MODEL}:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "hi" }] }],
+          tools: [{ functionDeclarations: [{ name: "record_step", parameters: { type: "object", properties: {} } }] }],
+        }),
+      })
+      expect(res.status).toBe(200)
+      expect(seen).toEqual([`/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`])
+    })
+  })
+})

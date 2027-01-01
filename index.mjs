@@ -3014,7 +3014,15 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     return new Response(active.bodyText, { status: 403, headers: active.headers })
                   }
                 }
-                fetched = await fetch(input, { ...init, headers, body, redirect })
+                // 宿主按 loader base（/v1）拼出 /v1/models/...，上游 Gemini 只认 /v1beta/models/...，
+                // 在真正发出前把 G 协议请求的路径改写回 v1beta。
+                let geminiTarget = input
+                if (geminiRequest) {
+                  const rawInput = String(input?.url ?? input)
+                  const fixedInput = rawInput.replace(/^(https?:\/\/[^\/]+)\/v1\/models\//, "$1/v1beta/models/")
+                  if (fixedInput !== rawInput) geminiTarget = fixedInput
+                }
+                fetched = await fetch(geminiTarget, { ...init, headers, body, redirect })
                 if (credentialAllowed && isResponsesPost(input, init, baseUrl) && fetched.status === 403) {
                   const snapshotText = await fetched.clone().text()
                   if (isPassRateSuspension(fetched.status, snapshotText)) {
