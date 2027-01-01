@@ -47,7 +47,8 @@ import {
   rejectsToolCalls, recoveryFailure, recoveryKind, recoveryPlan, recoveryRequestAllowed, recoveryTransportFailure,
   readRecoveryText, waitForRecovery,
 } from "./recovery.mjs"
-import { SITES, resolveSite, siteAccount } from "./sites.mjs"
+import { SITES, resolveSite, siteAccount } from "./sites.mjs" 
+import { upstreamFetch } from "./upstream-fetch.mjs"
 import {
   NewapiPlugin,
   Sub2apiPlugin,
@@ -259,7 +260,7 @@ async function requestPanelUrl(url, options = {}) {
   if (ua) headers["user-agent"] = ua
   if (body !== undefined) headers["content-type"] = "application/json"
 
-  const res = await fetch(url, {
+  const res = await upstreamFetch(url, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -710,7 +711,7 @@ function ensureGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
 // 某个 key 能用的模型
 async function listModelsForKey(baseUrl, key, ua) {
   try {
-    const res = await fetch(`${baseUrl}/models`, {
+    const res = await upstreamFetch(`${baseUrl}/models`, {
       headers: { authorization: `Bearer ${key}`, "user-agent": ua },
       signal: AbortSignal.timeout(15000),
     })
@@ -1176,7 +1177,7 @@ async function probeToolSupport(baseUrl, key, model, ua) {
   // 通用 Responses 探测无法测出 Claude Code 的工具能力。
   if (isClaudeModel(model)) return null
   try {
-    const res = await fetch(`${baseUrl}/responses`, {
+    const res = await upstreamFetch(`${baseUrl}/responses`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${key}`,
@@ -2109,7 +2110,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           let gatewayError = primaryKeyInvalid ? "主 API key 在面板中不存在或已禁用" : ""
           if (!primaryKeyInvalid) {
             try {
-              const res = await fetch(`${baseUrl}/usage`, {
+              const res = await upstreamFetch(`${baseUrl}/usage`, {
                 headers: { authorization: `Bearer ${key}`, "user-agent": ua },
                 signal: gatewaySignal,
               })
@@ -2956,7 +2957,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     return new Response(active.bodyText, { status: 403, headers: active.headers })
                   }
                 }
-                fetched = await fetch(input, { ...init, headers, body, redirect })
+                fetched = await upstreamFetch(input, { ...init, headers, body, redirect })
                 if (credentialAllowed && isResponsesPost(input, init, baseUrl) && fetched.status === 403) {
                   const snapshotText = await fetched.clone().text()
                   if (isPassRateSuspension(fetched.status, snapshotText)) {
@@ -3379,7 +3380,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         const cache = groupCache ?? (await groupStore.read())
         let data
         try {
-          const res = await fetch(`${baseUrl}/models`, {
+          const res = await upstreamFetch(`${baseUrl}/models`, {
             headers: { authorization: `Bearer ${key}`, "user-agent": ua },
             signal: AbortSignal.timeout(15000),
           })

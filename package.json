@@ -15,6 +15,7 @@
     "turn-limits.mjs",
     "stream-limits.mjs",
     "recovery.mjs",
+    "upstream-fetch.mjs",
     "CHANGELOG.md",
     "scripts/codex-handoff.mjs",
     "examples/codex-handoff.hooks.json",
