@@ -170,6 +170,16 @@ function isClaudeModel(id) {
   return typeof id === "string" && id.startsWith("claude-")
 }
 
+// Gemini 走 Google Generative Language 协议（/v1beta/models/...:generateContent），
+// 与 OpenAI Responses 的 /v1/responses 不是同一套地址与请求体。
+function isGeminiModel(id) {
+  return typeof id === "string" && id.startsWith("gemini-")
+}
+
+function geminiBaseFrom(baseUrl) {
+  return String(baseUrl ?? "").trim().replace(/\/+$/, "").replace(/\/v1$/, "") + "/v1beta"
+}
+
 // 星驰只放行系统提示里带 Claude Code 身份的 Claude 请求（实测：UA 和请求头都不看）。
 // 调用方没有带时补在最前面；真 Claude Code 已经带了，原样不动。
 const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
@@ -722,6 +732,29 @@ async function listModelsForKey(baseUrl, key, ua) {
   }
 }
 
+// 网关把 Gemini 挂在 /v1beta/models 下（OpenAI 兼容的 /v1/models 里没有它），
+// 且鉴权走 x-goog-api-key 请求头，不能用 ?key= 或 Bearer。
+async function listGeminiModels(baseUrl, key, ua) {
+  try {
+    const res = await fetch(`${geminiBaseFrom(baseUrl)}/models`, {
+      headers: { "x-goog-api-key": key, "user-agent": ua },
+      signal: AbortSignal.timeout(15000),
+    })
+    if (!res.ok) return []
+    const body = await res.json()
+    if (!Array.isArray(body?.models)) return []
+    return body.models
+      .filter(m => typeof m?.name === "string" && m.name.startsWith("models/"))
+      .map(m => ({
+        id: m.name.slice("models/".length),
+        display_name: m.displayName,
+        limit: { context: m.inputTokenLimit, output: m.outputTokenLimit },
+      }))
+  } catch {
+    return []
+  }
+}
+
 // 面板账号的余额：普通余额与专属余额
 async function readPanelBalances(panelBase, token, ua) {
   try {
@@ -1125,11 +1158,16 @@ function fallbackModels(models) {
 // 发给厂商的模型名在 api.id 里。形状不对，magpie 会当成"这个模型不推理"。
 function wireEntry(entry, { apiId, name, rate, baseUrl, reasoning = true } = {}) {
   const claude = isClaudeModel(entry.id)
+  const gemini = isGeminiModel(entry.id)
   const out = {
     ...entry,
     id: apiId ?? entry.id,
     name: name ?? entry.name,
-    api: { id: apiId ?? entry.id, url: baseUrl, npm: claude ? "@ai-sdk/anthropic" : "@ai-sdk/openai" },
+    api: {
+      id: apiId ?? entry.id,
+      url: gemini ? geminiBaseFrom(baseUrl) : baseUrl,
+      npm: claude ? "@ai-sdk/anthropic" : gemini ? "@ai-sdk/google" : "@ai-sdk/openai",
+    },
     capabilities: {
       temperature: true,
       reasoning,
@@ -1175,6 +1213,8 @@ function recoveryFailureFromText(text) {
 async function probeToolSupport(baseUrl, key, model, ua) {
   // 通用 Responses 探测无法测出 Claude Code 的工具能力。
   if (isClaudeModel(model)) return null
+  // Gemini 走 v1beta，探测请求体也不是 Responses 形状。
+  if (isGeminiModel(model)) return null
   try {
     const res = await fetch(`${baseUrl}/responses`, {
       method: "POST",
@@ -1920,6 +1960,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
     const store = await probeCacheStore(magpieDir)
     await mapWithLimit(models, 4, async ({ entry, key, group }) => {
       if (isClaudeModel(entry.id)) return
+      if (isGeminiModel(entry.id)) return
       const allowProbe = toolProbeEnabled && (!group || group.source !== "dedicated" && Number(group.rate) <= 1)
       const supported = await toolSupportWithCache(store, baseUrl, key, entry.id, ua, allowProbe)
       if (typeof supported !== "boolean") return
@@ -2628,9 +2669,11 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             } else {
               headers.delete("authorization")
               headers.delete("x-api-key")
+              headers.delete("x-goog-api-key")
             }
 
             let claudeRequest = false
+            let geminiRequest = false
             const multipart = headers.get("content-type")?.includes("multipart")
             let body = init?.body
             if (body == null && !multipart && input instanceof Request && input.body) {
@@ -2719,6 +2762,14 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
 
               const marked = modelInBody(text)
               if (marked) normalized = stripModelMark(normalized, marked.raw)
+              // Gemini 请求体是 Google Generative Language 协议（contents/parts），
+              // 走 /v1beta/models/{model}:generateContent，不是 Responses 协议。
+              try {
+                const parsedForGemini = JSON.parse(normalized)
+                const geminiFromUrl = /\/models\/(gemini-[^/:?]+):(?:streamGenerateContent|generateContent)/.exec(String(input?.url ?? input))
+                geminiRequest = isGeminiModel(parsedForGemini?.model) || Boolean(geminiFromUrl)
+                if (geminiFromUrl) requestModel = geminiFromUrl[1]
+              } catch {}
               if (credentialAllowed) {
                 try {
                   const parsed = JSON.parse(normalized)
@@ -2731,6 +2782,12 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
                     routedGroupKey = groupKey
                     if (headers.has("x-api-key")) headers.set("x-api-key", groupKey)
                     if (headers.has("authorization")) headers.set("authorization", `Bearer ${groupKey}`)
+                  }
+                  if (geminiRequest) {
+                    // google 协议只认 x-goog-api-key；AI SDK 本来就会带它，
+                    // 这里只在缺失时补，并清掉 OpenAI 式鉴权头。
+                    headers.delete("authorization")
+                    headers.set("x-goog-api-key", routedGroupKey || headers.get("x-goog-api-key") || key)
                   }
                   if (parsed && typeof parsed === "object" && isClaudeModel(parsed.model)) {
                     const identified = withClaudeCodeIdentity(parsed)
@@ -2872,7 +2929,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               }
             }
             // 分组映射可以继续使用现有 key，但不能再回落到已确认失效的主 key。
-            const sentKey = headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? headers.get("x-api-key")
+            const sentKey = headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
+              headers.get("x-api-key") ?? headers.get("x-goog-api-key")
             if (credentialAllowed && routing.primaryKeyInvalid === true &&
                 (sentKey === currentKey || sentKey === key) && !routedGroupKey) {
               return primaryKeyUnavailableResponse(site, Object.keys(routing.groupKeys ?? {}).length > 0)
@@ -3329,7 +3387,7 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
               for (const g of orderedGroups) {
                 const gkey = groupKeys[g.id]
                 if (!gkey) continue
-                const rows = await listModelsForKey(baseUrl, gkey, ua)
+                const rows = [...await listModelsForKey(baseUrl, gkey, ua), ...await listGeminiModels(baseUrl, gkey, ua)]
                 for (const row of rows) {
                   const id = row?.id
                   if (!id || id.startsWith("gpt-image") || Object.hasOwn(out, id)) continue
@@ -3390,6 +3448,8 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
         } catch {
           return fallbackModels(provider.models)
         }
+        // Gemini 不在 OpenAI 兼容的 /models 清单里，单独走 /v1beta/models。
+        data = [...data, ...await listGeminiModels(baseUrl, key, ua)]
 
         const out = {}
         const toolProbes = []
