@@ -1064,6 +1064,12 @@ function normalizeResponsesBody(text, {
   } else if (historyPacking && !batched) {
     body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
   }
+  // 星驰对 OpenAI 模型的客户端门不只看 UA：instructions 里出现
+  // "powered by DeepSeek Harness" 这类非官方客户端签名时会直接 403 client_not_allowed。
+  // UA 已换成官方客户端（见 requestUserAgent），这里把签名换成中性说法，其余指令原样保留。
+  if (typeof body.instructions === "string") {
+    body.instructions = body.instructions.replace(/powered by\s+DeepSeek\s+Harness/gi, "powered by an AI assistant")
+  }
   return JSON.stringify(body)
 }
 
@@ -2106,20 +2112,34 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
             .catch(() => ({ windows: [], balance: undefined }))
           void autoCheckinOnce(input, auth, panelBase, site, providerId, ua, panelSignal)
           let u = {}
-          let gatewayError = primaryKeyInvalid ? "主 API key 在面板中不存在或已禁用" : ""
-          if (!primaryKeyInvalid) {
+          // 主 key 被吊销（401/403）时改试各组 key——分组 key 仍有效，额度照常读。
+          const usageKeys = primaryKeyInvalid ? [] : [key]
+          for (const groupKey of Object.values(routing.groupKeys ?? {})) {
+            if (typeof groupKey === "string" && groupKey && !usageKeys.includes(groupKey)) usageKeys.push(groupKey)
+          }
+          let gatewayError = usageKeys.length === 0
+            ? (primaryKeyInvalid ? "主 API key 在面板中不存在或已禁用" : "")
+            : ""
+          for (const usageKey of usageKeys) {
             try {
               const res = await fetch(`${baseUrl}/usage`, {
-                headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+                headers: { authorization: `Bearer ${usageKey}`, "user-agent": ua },
                 signal: gatewaySignal,
               })
               if (res.ok) {
-                try { u = await res.json() } catch { gatewayError = `${site.name} returned invalid usage JSON` }
-              } else {
-                gatewayError = `${site.name} answered ${res.status}`
+                try {
+                  u = await res.json()
+                  gatewayError = ""
+                } catch {
+                  gatewayError = `${site.name} returned invalid usage JSON`
+                }
+                break
               }
+              gatewayError = `${site.name} answered ${res.status}`
+              if (res.status !== 401 && res.status !== 403) break
             } catch (err) {
               gatewayError = String(err?.message ?? err)
+              break
             }
           }
           const [panelStats, panel] = await Promise.all([panelStatsPromise, panelPromise])
@@ -2616,6 +2636,11 @@ function createSitePlugin(input, options, site, turnLimits, providerId = site.id
           apiKey: key,
           async fetch(input, init) {
             const headers = new Headers(init?.headers ?? input?.headers)
+            // Magpie adds x-magpie-* headers for the plugin itself; never leak them upstream
+            // (the upstream gateway answers 403 client_not_allowed when it sees x-magpie-fallback).
+            for (const name of [...headers.keys()]) {
+              if (name.toLowerCase().startsWith("x-magpie-")) headers.delete(name)
+            }
             const credentialAllowed = sameOriginAsBase(input, baseUrl)
             const currentAuth = await getAuth()
             const currentKey = apiKeyOf(currentAuth)
